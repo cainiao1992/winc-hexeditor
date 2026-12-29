@@ -25,7 +25,8 @@ cp target/release/winc-hexeditor plugins/hexeditor/.winc-bin/
 ## Releasing
 
 Push a `v<version>` tag. GitHub Actions builds the six platform archives, publishes them as a
-GitHub release, and records their URLs, sizes and SHA-256 digests in `plugins/hexeditor/plugin.json`.
+GitHub release whose notes come from the matching `CHANGELOG.md` section, and records their URLs,
+sizes and SHA-256 digests in `plugins/hexeditor/plugin.json`.
 
 ## License
 

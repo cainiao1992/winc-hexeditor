@@ -135,10 +135,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          python3 scripts/changelog.py "${TAG#v}" --output "$notes"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.zip --clobber
+            gh release edit "$TAG" --notes-file "$notes"
           elif gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" dist/*.zip --title "$TAG" --generate-notes
+            gh release create "$TAG" dist/*.zip --title "$TAG" --notes-file "$notes"
           else
-            gh release create "$TAG" dist/*.zip --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+            gh release create "$TAG" dist/*.zip --title "$TAG" --notes-file "$notes" --target "$GITHUB_SHA"
           fi
