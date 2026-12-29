@@ -1,0 +1,27 @@
+# Hex Editor for Winc
+
+Edit binary files in Winc, with an offset, hexadecimal and ASCII view.
+
+[English guide](plugins/hexeditor/README.md) · [简体中文](plugins/hexeditor/README.zh-CN.md)
+
+## Install
+
+In Winc 0.4.0 or later, open Settings → Plugins → Add plugin, choose Git, and enter
+`https://github.com/cainiao1992/winc-hexeditor`. Enable Hex Editor and approve its executable.
+
+## Development
+
+Requires stable Rust.
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+mkdir -p plugins/hexeditor/.winc-bin
+cp target/release/winc-hexeditor plugins/hexeditor/.winc-bin/
+```
+
+## License
+
+MIT.
