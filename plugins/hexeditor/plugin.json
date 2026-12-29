@@ -20,7 +20,39 @@
       "linux": "${plugin:dir}/.winc-bin/winc-hexeditor",
       "windows": "${plugin:dir}/.winc-bin/winc-hexeditor.exe"
     },
-    "platforms": ["macos", "linux", "windows"]
+    "platforms": ["macos", "linux", "windows"],
+    "binaries": {
+      "macos-arm64": {
+        "url": "https://github.com/cainiao1992/winc-hexeditor/releases/download/v0.2.1/winc-hexeditor-macos-arm64.zip",
+        "sha256": "a0fa004fdd76a85aac35d7e2fa14a1f70757371b135a755f54dd9f3f9e731330",
+        "size": 393623
+      },
+      "macos-x64": {
+        "url": "https://github.com/cainiao1992/winc-hexeditor/releases/download/v0.2.1/winc-hexeditor-macos-x64.zip",
+        "sha256": "a74a645f70bf81c4aa4b0bafcf43cfc2b572ee85871b83ce38d14e22b922671a",
+        "size": 437026
+      },
+      "linux-arm64": {
+        "url": "https://github.com/cainiao1992/winc-hexeditor/releases/download/v0.2.1/winc-hexeditor-linux-arm64.zip",
+        "sha256": "5f6f6a880ef3a6e67524835a70bd2b05dadf71ab81ec5de183ebc6e3d9794713",
+        "size": 407403
+      },
+      "linux-x64": {
+        "url": "https://github.com/cainiao1992/winc-hexeditor/releases/download/v0.2.1/winc-hexeditor-linux-x64.zip",
+        "sha256": "fa6513b68617b32f48d4d932911df3ad47e310f4aca85de5922cca5f385a4409",
+        "size": 455654
+      },
+      "windows-arm64": {
+        "url": "https://github.com/cainiao1992/winc-hexeditor/releases/download/v0.2.1/winc-hexeditor-windows-arm64.zip",
+        "sha256": "af85e0473f44f2dbfc6ae43a6d4ea336126a06b04e04335fe6af4c704998b961",
+        "size": 401380
+      },
+      "windows-x64": {
+        "url": "https://github.com/cainiao1992/winc-hexeditor/releases/download/v0.2.1/winc-hexeditor-windows-x64.zip",
+        "sha256": "2e7ed2d7c209e6fc77121fb2114cd8e560263e15ecbd893804e37fd13a763e16",
+        "size": 444666
+      }
+    }
   },
   "contributes": {
     "pages": [
