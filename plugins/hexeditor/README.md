@@ -35,6 +35,7 @@ No font ships with the plugin; it uses the font Winc reports, or the platform mo
 
 `file` scope `all`: the page opens any binary file the user chooses, including remote files, and
 reads it in blocks. Writes only happen during a save, with the save token Winc gives the plugin.
+The plugin keeps no data of its own and sends nothing to other services.
 
 ## Limits
 
