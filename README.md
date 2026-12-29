@@ -17,10 +17,15 @@ Requires stable Rust.
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+python3 -m unittest discover -s scripts -p 'test_*.py'
 cargo build --release
 mkdir -p plugins/hexeditor/.winc-bin
 cp target/release/winc-hexeditor plugins/hexeditor/.winc-bin/
 ```
+
+Winc 0.4.0 does not know the `openWithOnly` page key, so `winc plugin check plugins/hexeditor`
+reports a warning for it; the plugin still loads and works on 0.4.0. On 0.4.0 saves fall back to
+streaming the whole file in 512 KiB chunks, because ranged patches are not supported there.
 
 ## Releasing
 

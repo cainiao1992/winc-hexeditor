@@ -25,7 +25,8 @@ No font ships with the plugin; it uses the font Winc reports, or the platform mo
   the ASCII column is active and every selected byte is printable. Cut removes the selected bytes.
   Paste accepts hex pairs in the hex column and plain text in the ASCII column.
 - Saving writes the edits as one ranged patch, including insertions and deletions, or streams the
-  whole file in 512 KiB chunks when the change set is too large for one request. If the file changed
+  whole file in 512 KiB chunks when the change set is too large for one request. On hosts that do
+  not support ranged patches (Winc 0.4.0), saving always streams the whole file. If the file changed
   on disk while open, Winc rejects the write and the plugin reloads the file instead of overwriting
   it.
 - The caret and cursor highlight appear once the canvas has keyboard focus (click once). The byte

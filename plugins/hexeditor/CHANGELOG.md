@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2
+
+- Ship the plugin icon in the package.
+- Fall back to whole-file chunked saving on hosts without ranged patches (Winc 0.4.0), and refuse
+  files over Winc's 16 MiB inline limit instead of failing with an invalid request.
+- Save on a background thread with per-page locks so the other pages stay responsive.
+- Cache the patch layout, record typed runs as one splice, and keep undo within its byte and batch
+  limits.
+- Read only the font headers and name tables when listing installed fonts instead of loading whole
+  font files.
+- Reuse the frame buffer and hold the glyph cache lock once per frame.
+- Probe remote files every five seconds instead of every frame.
+
 ## 0.2.1
 
 - Keep wheel scrolling in place instead of snapping back to the cursor, and hide the caret when the
