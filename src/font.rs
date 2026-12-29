@@ -3,6 +3,8 @@
 //! directories, falling back to the platform's own monospace font.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use ttf_parser::{Face as Parsed, GlyphId, name_id};
@@ -77,11 +79,11 @@ fn text_of(name: ttf_parser::name::Name) -> Option<String> {
 }
 
 /// The family and style names of a face the way a font engine reports them.
-fn names(face: &Parsed) -> Option<(String, String)> {
+fn family_and_style(names: ttf_parser::name::Names) -> Option<(String, String)> {
     let pick = |ids: [u16; 3]| {
         ids.into_iter().find_map(|id| {
             let mut found: Option<String> = None;
-            for name in face.names() {
+            for name in names {
                 if name.name_id != id {
                     continue;
                 }
@@ -102,6 +104,136 @@ fn names(face: &Parsed) -> Option<(String, String)> {
         pick([21, name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY])?,
         pick([22, name_id::TYPOGRAPHIC_SUBFAMILY, name_id::SUBFAMILY])?,
     ))
+}
+
+#[cfg(test)]
+fn names(face: &Parsed) -> Option<(String, String)> {
+    family_and_style(face.names())
+}
+
+/// One face of a font file with the family and style its name table gives.
+struct FaceName {
+    index: u32,
+    family: String,
+    style: String,
+}
+
+fn read_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Option<()> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(buf).ok()
+}
+
+fn be16(bytes: &[u8]) -> u16 {
+    u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+fn be32(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn is_sfnt(magic: &[u8]) -> bool {
+    matches!(magic, [0, 1, 0, 0] | b"true" | b"OTTO")
+}
+
+/// The faces of a font file, read from the header and its name table only so
+/// a catalogue scan never loads the whole file.
+fn header_faces(path: &Path) -> Option<Vec<FaceName>> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if !(12..=MAX_FONT_BYTES).contains(&len) {
+        return None;
+    }
+    let mut head = [0u8; 12];
+    read_at(&mut file, 0, &mut head)?;
+    let mut offsets = Vec::new();
+    if &head[..4] == b"ttcf" {
+        let count = (be32(&head[8..12]) as usize).min(64);
+        if count == 0 {
+            return None;
+        }
+        let mut raw = vec![0u8; count * 4];
+        read_at(&mut file, 12, &mut raw)?;
+        offsets.extend(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u64::from(be32(chunk))),
+        );
+    } else if is_sfnt(&head[..4]) {
+        offsets.push(0);
+    } else {
+        return None;
+    }
+    let mut faces = Vec::new();
+    for (index, offset) in offsets.into_iter().enumerate() {
+        if let Some((family, style)) = face_from_header(&mut file, offset, len) {
+            faces.push(FaceName {
+                index: index as u32,
+                family,
+                style,
+            });
+        }
+    }
+    Some(faces)
+}
+
+fn face_from_header(file: &mut File, offset: u64, len: u64) -> Option<(String, String)> {
+    let mut head = [0u8; 12];
+    read_at(file, offset, &mut head)?;
+    if !is_sfnt(&head[..4]) {
+        return None;
+    }
+    let count = be16(&head[4..6]) as usize;
+    if count == 0 || count > 4096 {
+        return None;
+    }
+    let mut records = vec![0u8; count * 16];
+    read_at(file, offset + 12, &mut records)?;
+    let mut name_table = None;
+    for record in records.as_chunks::<16>().0 {
+        if &record[..4] == b"name" {
+            name_table = Some((
+                u64::from(be32(&record[8..12])),
+                u64::from(be32(&record[12..16])),
+            ));
+            break;
+        }
+    }
+    let (table_offset, table_length) = name_table?;
+    if table_length == 0 || table_length > 1 << 20 {
+        return None;
+    }
+    if table_offset.checked_add(table_length)? > len {
+        return None;
+    }
+    let mut data = vec![0u8; table_length as usize];
+    read_at(file, table_offset, &mut data)?;
+    let table = ttf_parser::name::Table::parse(&data)?;
+    family_and_style(table.names)
+}
+
+/// The faces of a font file read by loading the whole file, used when the
+/// header scan cannot read it.
+fn loaded_faces(path: &Path) -> Option<Vec<FaceName>> {
+    let data = load(path)?;
+    let collection = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttc" | "otc"));
+    let mut faces = Vec::new();
+    for index in 0..if collection { 64 } else { 1 } {
+        let Ok(face) = Parsed::parse(&data, index) else {
+            break;
+        };
+        if let Some((family, style)) = family_and_style(face.names()) {
+            faces.push(FaceName {
+                index,
+                family,
+                style,
+            });
+        }
+    }
+    Some(faces)
 }
 
 fn load(path: &Path) -> Option<Arc<[u8]>> {
@@ -186,23 +318,13 @@ fn catalogue() -> &'static Mutex<Catalogue> {
         }
         let mut found: Catalogue = HashMap::new();
         for path in files {
-            let Some(data) = load(&path) else { continue };
-            let collection = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttc" | "otc"));
-            for index in 0..if collection { 64 } else { 1 } {
-                let Ok(face) = Parsed::parse(&data, index) else {
-                    break;
-                };
-                let Some((family, style)) = names(&face) else {
-                    continue;
-                };
-                let regular = matches!(style.as_str(), "Regular" | "Book" | "Normal");
-                found.entry(family).or_default().push(Candidate {
+            let faces = header_faces(&path).or_else(|| loaded_faces(&path));
+            for face in faces.unwrap_or_default() {
+                let regular = matches!(face.style.as_str(), "Regular" | "Book" | "Normal");
+                found.entry(face.family).or_default().push(Candidate {
                     path: path.clone(),
-                    index,
-                    rank: if regular { 0 } else { 1 + index },
+                    index: face.index,
+                    rank: if regular { 0 } else { 1 + face.index },
                 });
             }
         }
@@ -405,6 +527,29 @@ mod tests {
             let font = font_at(path.to_str(), 20.0).expect("a font file loads by path");
             assert!(font.cell > 0.0);
         }
+    }
+
+    #[test]
+    fn the_header_scan_agrees_with_loading_the_font_file() {
+        let mut files = Vec::new();
+        for root in directories() {
+            collect(&root, &mut files);
+        }
+        let found = files.into_iter().find_map(|path| {
+            let header = header_faces(&path)?;
+            let loaded = loaded_faces(&path)?;
+            (!header.is_empty() && !loaded.is_empty()).then_some((header, loaded))
+        });
+        let Some((header, loaded)) = found else {
+            return;
+        };
+        let describe = |faces: &[FaceName]| -> Vec<(u32, String, String)> {
+            faces
+                .iter()
+                .map(|face| (face.index, face.family.clone(), face.style.clone()))
+                .collect()
+        };
+        assert_eq!(describe(&header), describe(&loaded));
     }
 
     #[test]

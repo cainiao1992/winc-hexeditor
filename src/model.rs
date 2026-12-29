@@ -1,6 +1,7 @@
 //! The document model: pending patches over cached disk blocks, the nibble
 //! cursor and selection, undo and redo, paste parsing and save runs.
 
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
@@ -41,14 +42,6 @@ pub struct Patch {
     pub data: Vec<u8>,
 }
 
-/// A patch ready to be sent to the host: the disk range it replaces and the
-/// bytes that take its place.
-pub struct Run {
-    pub offset: u64,
-    pub length: u64,
-    pub data: Vec<u8>,
-}
-
 /// One recorded content edit: the position it applied at, the bytes removed
 /// and inserted, and the disk offset of the removed range when it lay on
 /// unpatched disk (so undoing it can drop the patch without the block cache).
@@ -64,6 +57,67 @@ impl Splice {
     fn weight(&self) -> usize {
         self.removed.len().max(self.inserted.len())
     }
+}
+
+/// Appends a one-byte change to the last splice when it continues the same
+/// run, so typing a byte range records one splice instead of one per byte.
+fn push_change(changes: &mut Vec<Splice>, at: u64, old: u8, new: u8, disk: Option<u64>) {
+    if let Some(run) = changes.last_mut() {
+        let end = run.at + run.inserted.len() as u64;
+        if at == end {
+            let len = run.inserted.len() as u64;
+            if run.disk.is_some_and(|start| disk != Some(start + len)) {
+                run.disk = None;
+            }
+            run.removed.push(old);
+            run.inserted.push(new);
+            return;
+        }
+        if at + 1 == end {
+            run.inserted.pop();
+            run.inserted.push(new);
+            if run.removed.last() == Some(&new) {
+                run.removed.pop();
+                run.inserted.pop();
+                if run.inserted.is_empty() {
+                    changes.pop();
+                }
+            }
+            return;
+        }
+    }
+    changes.push(Splice {
+        at,
+        removed: vec![old],
+        inserted: vec![new],
+        disk,
+    });
+}
+
+/// Where a patch sits in content coordinates.
+#[derive(Clone, Copy)]
+struct PlacedEntry {
+    key: u64,
+    offset: u64,
+    old_len: u64,
+    content_start: u64,
+    data_len: u64,
+}
+
+impl PlacedEntry {
+    fn content_end(&self) -> u64 {
+        self.content_start + self.data_len
+    }
+
+    fn disk_end(&self) -> u64 {
+        self.offset + self.old_len
+    }
+}
+
+#[derive(Default)]
+struct PlacedCache {
+    entries: Vec<PlacedEntry>,
+    stale: bool,
 }
 
 /// Where a content position sits in the patch map.
@@ -112,6 +166,7 @@ pub struct Document {
     undo_len: usize,
     blocks: HashMap<u64, Vec<u8>>,
     lru: VecDeque<u64>,
+    placed: RefCell<PlacedCache>,
     pub head: u64,
     pub anchor: u64,
     pub nibble: Nibble,
@@ -131,6 +186,7 @@ impl Document {
             undo_len: 0,
             blocks: HashMap::new(),
             lru: VecDeque::new(),
+            placed: RefCell::new(PlacedCache::default()),
             head: 0,
             anchor: 0,
             nibble: Nibble::High,
@@ -144,6 +200,7 @@ impl Document {
         self.disk_size = size;
         self.size = size;
         self.edits.clear();
+        self.edits_changed();
         self.undo.clear();
         self.redo.clear();
         self.undo_len = 0;
@@ -158,6 +215,7 @@ impl Document {
     pub fn rebase(&mut self) {
         self.disk_size = self.size;
         self.edits.clear();
+        self.edits_changed();
         self.blocks.clear();
         self.lru.clear();
         self.join_typing = false;
@@ -174,34 +232,61 @@ impl Document {
         self.anchor = self.anchor.min(last);
     }
 
+    fn edits_changed(&self) {
+        self.placed.borrow_mut().stale = true;
+    }
+
+    /// The pending patches placed in content coordinates, rebuilt on demand.
+    fn placed(&self) -> Ref<'_, [PlacedEntry]> {
+        {
+            let mut cache = self.placed.borrow_mut();
+            if cache.stale {
+                cache.entries.clear();
+                let mut content = 0u64;
+                let mut disk = 0u64;
+                for (&key, patch) in &self.edits {
+                    let content_start = content + (patch.offset - disk);
+                    let data_len = patch.data.len() as u64;
+                    cache.entries.push(PlacedEntry {
+                        key,
+                        offset: patch.offset,
+                        old_len: patch.old_len,
+                        content_start,
+                        data_len,
+                    });
+                    content = content_start + data_len;
+                    disk = patch.offset + patch.old_len;
+                }
+                cache.stale = false;
+            }
+        }
+        Ref::map(self.placed.borrow(), |cache| cache.entries.as_slice())
+    }
+
     /// Where content position `pos` falls in the patch map.
     fn site(&self, pos: u64) -> Site {
-        let mut content = 0u64;
-        let mut disk = 0u64;
-        for (&key, patch) in &self.edits {
-            let content_start = content + (patch.offset - disk);
-            if pos < content_start {
-                return Site::Disk {
-                    offset: disk + (pos - content),
-                };
-            }
-            let data_len = patch.data.len() as u64;
-            let patch_end = content_start + data_len;
-            if data_len == 0 {
-                if pos == content_start {
-                    return Site::Patch { key, index: 0 };
-                }
-            } else if pos < patch_end {
-                return Site::Patch {
-                    key,
-                    index: (pos - content_start) as usize,
-                };
-            }
-            content = patch_end;
-            disk = patch.offset + patch.old_len;
+        let placed = self.placed();
+        let at = placed.partition_point(|entry| entry.content_start < pos);
+        if let Some(entry) = placed.get(at)
+            && entry.content_start == pos
+        {
+            return Site::Patch {
+                key: entry.key,
+                index: 0,
+            };
+        }
+        let Some(prev) = at.checked_sub(1).and_then(|i| placed.get(i)) else {
+            return Site::Disk { offset: pos };
+        };
+        let end = prev.content_end();
+        if pos < end {
+            return Site::Patch {
+                key: prev.key,
+                index: (pos - prev.content_start) as usize,
+            };
         }
         Site::Disk {
-            offset: disk + (pos - content),
+            offset: prev.disk_end() + (pos - end),
         }
     }
 
@@ -215,22 +300,26 @@ impl Document {
         if end > self.size {
             return None;
         }
-        let mut content = 0u64;
-        let mut disk = 0u64;
-        for patch in self.edits.values() {
-            let content_start = content + (patch.offset - disk);
-            let data_len = patch.data.len() as u64;
-            let patch_end = content_start + data_len;
-            if at < content_start {
-                return (end <= content_start).then_some(disk + (at - content));
-            }
-            if at < patch_end {
-                return None;
-            }
-            content = patch_end;
-            disk = patch.offset + patch.old_len;
-        }
-        Some(disk + (at - content))
+        let placed = self.placed();
+        let idx = placed.partition_point(|entry| entry.content_start <= at);
+        let (disk_at, next_start) =
+            if let Some(prev) = idx.checked_sub(1).and_then(|i| placed.get(i)) {
+                if at < prev.content_end() {
+                    return None;
+                }
+                (
+                    prev.disk_end() + (at - prev.content_end()),
+                    placed
+                        .get(idx)
+                        .map_or(u64::MAX, |entry| entry.content_start),
+                )
+            } else {
+                (
+                    at,
+                    placed.first().map_or(u64::MAX, |entry| entry.content_start),
+                )
+            };
+        (end <= next_start).then_some(disk_at)
     }
 
     /// The current content byte at `at`, if its disk block is cached.
@@ -238,21 +327,16 @@ impl Document {
         if at >= self.size {
             return None;
         }
-        let mut content = 0u64;
-        let mut disk = 0u64;
-        for patch in self.edits.values() {
-            let content_start = content + (patch.offset - disk);
-            if at < content_start {
-                return self.disk_byte(disk + (at - content));
-            }
-            let data_len = patch.data.len() as u64;
-            if at < content_start + data_len {
-                return Some(patch.data[(at - content_start) as usize]);
-            }
-            content = content_start + data_len;
-            disk = patch.offset + patch.old_len;
+        let placed = self.placed();
+        let idx = placed.partition_point(|entry| entry.content_start <= at);
+        let Some(prev) = idx.checked_sub(1).and_then(|i| placed.get(i)) else {
+            return self.disk_byte(at);
+        };
+        if at < prev.content_end() {
+            let patch = self.edits.get(&prev.key)?;
+            return Some(patch.data[(at - prev.content_start) as usize]);
         }
-        self.disk_byte(disk + (at - content))
+        self.disk_byte(prev.disk_end() + (at - prev.content_end()))
     }
 
     fn copy_disk(&self, start: u64, end: u64, out: &mut [u8]) {
@@ -282,26 +366,30 @@ impl Document {
             return;
         }
         let end = (start + out.len() as u64).min(self.size);
-        let mut content = 0u64;
-        let mut disk = 0u64;
-        for patch in self.edits.values() {
-            let content_start = content + (patch.offset - disk);
+        let placed = self.placed();
+        let i = placed.partition_point(|entry| entry.content_end() <= start);
+        let (mut content, mut disk) = match i.checked_sub(1).and_then(|k| placed.get(k)) {
+            Some(prev) => (prev.content_end(), prev.disk_end()),
+            None => (0, 0),
+        };
+        for entry in &placed[i..] {
+            let content_start = entry.content_start;
             if let Some((lo, hi)) = intersect((content, content_start), (start, end)) {
                 let d0 = disk + (lo - content);
                 let d1 = disk + (hi - content);
                 let slice = &mut out[(lo - start) as usize..(hi - start) as usize];
                 self.copy_disk(d0, d1, slice);
             }
-            let data_len = patch.data.len() as u64;
-            let patch_end = content_start + data_len;
+            let patch_end = entry.content_end();
             if let Some((lo, hi)) = intersect((content_start, patch_end), (start, end)) {
+                let patch = &self.edits[&entry.key];
                 let from = (lo - content_start) as usize;
                 let to = (hi - content_start) as usize;
                 out[(lo - start) as usize..(hi - start) as usize]
                     .copy_from_slice(&patch.data[from..to]);
             }
             content = patch_end;
-            disk = patch.offset + patch.old_len;
+            disk = entry.disk_end();
             if content >= end {
                 return;
             }
@@ -337,19 +425,22 @@ impl Document {
             return;
         }
         let end = (start + out.len() as u64).min(self.size);
-        let mut content = 0u64;
-        let mut disk = 0u64;
-        for patch in self.edits.values() {
-            let content_start = content + (patch.offset - disk);
+        let placed = self.placed();
+        let i = placed.partition_point(|entry| entry.content_end() <= start);
+        let (mut content, mut disk) = match i.checked_sub(1).and_then(|k| placed.get(k)) {
+            Some(prev) => (prev.content_end(), prev.disk_end()),
+            None => (0, 0),
+        };
+        for entry in &placed[i..] {
+            let content_start = entry.content_start;
             if let Some((lo, hi)) = intersect((content, content_start), (start, end)) {
                 let d0 = disk + (lo - content);
                 let d1 = disk + (hi - content);
                 let slice = &mut out[(lo - start) as usize..(hi - start) as usize];
                 self.mark_missing(d0, d1, slice);
             }
-            let data_len = patch.data.len() as u64;
-            content = content_start + data_len;
-            disk = patch.offset + patch.old_len;
+            content = entry.content_end();
+            disk = entry.disk_end();
             if content >= end {
                 return;
             }
@@ -380,10 +471,17 @@ impl Document {
         }
         let end = range.end.min(self.size);
         let start = range.start.min(end);
-        let mut content = 0u64;
-        let mut disk = 0u64;
-        for patch in self.edits.values() {
-            let content_start = content + (patch.offset - disk);
+        if start >= end {
+            return None;
+        }
+        let placed = self.placed();
+        let i = placed.partition_point(|entry| entry.content_end() <= start);
+        let (mut content, mut disk) = match i.checked_sub(1).and_then(|k| placed.get(k)) {
+            Some(prev) => (prev.content_end(), prev.disk_end()),
+            None => (0, 0),
+        };
+        for entry in &placed[i..] {
+            let content_start = entry.content_start;
             if let Some((lo, hi)) = intersect((content, content_start), (start, end)) {
                 let d0 = disk + (lo - content);
                 let d1 = disk + (hi - content);
@@ -391,9 +489,8 @@ impl Document {
                     return Some(block);
                 }
             }
-            let data_len = patch.data.len() as u64;
-            content = content_start + data_len;
-            disk = patch.offset + patch.old_len;
+            content = entry.content_end();
+            disk = entry.disk_end();
             if content >= end {
                 return None;
             }
@@ -495,8 +592,11 @@ impl Document {
             return;
         }
         let added: usize = changes.iter().map(Splice::weight).sum();
-        if join && let Some(last) = self.undo.back_mut() {
-            last.extend(changes);
+        let joins = join && self.undo.back().is_some() && self.undo_len + added <= UNDO_CHANGES;
+        if joins {
+            if let Some(last) = self.undo.back_mut() {
+                last.extend(changes);
+            }
         } else {
             self.redo.clear();
             self.undo.push_back(changes);
@@ -519,6 +619,7 @@ impl Document {
             && patch.data == removed
         {
             self.edits.remove(&disk);
+            self.edits_changed();
         }
     }
 
@@ -580,30 +681,41 @@ impl Document {
     }
 
     fn remove_content(&mut self, at: u64, end: u64, affected: &mut BTreeSet<u64>) {
-        let mut patch_edits: Vec<(u64, usize, usize)> = Vec::new();
-        let mut disk_deletes: Vec<(u64, u64)> = Vec::new();
-        let mut content = 0u64;
-        let mut disk = 0u64;
-        for (&key, patch) in &self.edits {
-            let content_start = content + (patch.offset - disk);
-            if let Some((lo, hi)) = intersect((content, content_start), (at, end)) {
+        let (patch_edits, disk_deletes) = {
+            let placed = self.placed();
+            let i = placed.partition_point(|entry| entry.content_end() <= at);
+            let (mut content, mut disk) = match i.checked_sub(1).and_then(|k| placed.get(k)) {
+                Some(prev) => (prev.content_end(), prev.disk_end()),
+                None => (0, 0),
+            };
+            let mut patch_edits: Vec<(u64, usize, usize)> = Vec::new();
+            let mut disk_deletes: Vec<(u64, u64)> = Vec::new();
+            for entry in &placed[i..] {
+                let content_start = entry.content_start;
+                if let Some((lo, hi)) = intersect((content, content_start), (at, end)) {
+                    disk_deletes.push((disk + (lo - content), hi - lo));
+                }
+                let patch_end = entry.content_end();
+                if let Some((lo, hi)) = intersect((content_start, patch_end), (at, end)) {
+                    patch_edits.push((
+                        entry.key,
+                        (lo - content_start) as usize,
+                        (hi - content_start) as usize,
+                    ));
+                }
+                content = patch_end;
+                disk = entry.disk_end();
+                if content >= end {
+                    break;
+                }
+            }
+            if content < end
+                && let Some((lo, hi)) = intersect((content, self.size), (at, end))
+            {
                 disk_deletes.push((disk + (lo - content), hi - lo));
             }
-            let data_len = patch.data.len() as u64;
-            if let Some((lo, hi)) = intersect((content_start, content_start + data_len), (at, end))
-            {
-                patch_edits.push((
-                    key,
-                    (lo - content_start) as usize,
-                    (hi - content_start) as usize,
-                ));
-            }
-            content = content_start + data_len;
-            disk = patch.offset + patch.old_len;
-        }
-        if let Some((lo, hi)) = intersect((content, self.size), (at, end)) {
-            disk_deletes.push((disk + (lo - content), hi - lo));
-        }
+            (patch_edits, disk_deletes)
+        };
         for (key, start, stop) in patch_edits {
             affected.insert(key);
             let remove = {
@@ -616,6 +728,7 @@ impl Document {
             if remove {
                 self.edits.remove(&key);
             }
+            self.edits_changed();
         }
         for (offset, len) in disk_deletes {
             self.delete_disk(offset, len);
@@ -640,6 +753,7 @@ impl Document {
                 },
             );
         }
+        self.edits_changed();
     }
 
     fn insert_content(&mut self, at: u64, bytes: &[u8]) -> Option<u64> {
@@ -670,6 +784,7 @@ impl Document {
                 }
             }
         };
+        self.edits_changed();
         self.size += bytes.len() as u64;
         key
     }
@@ -677,52 +792,48 @@ impl Document {
     /// Trims bytes of a patch that equal the disk bytes they replace, so a
     /// restored disk value leaves no edit behind.
     fn trim_patch(&mut self, key: u64) {
-        let trimmed = {
-            let Some(patch) = self.edits.get(&key) else {
-                return;
-            };
-            let mut offset = patch.offset;
-            let mut old_len = patch.old_len;
-            let (mut start, mut end) = (0usize, patch.data.len());
-            while start < end && old_len > 0 {
-                let Some(disk) = self.disk_byte(offset) else {
-                    break;
-                };
-                if disk != patch.data[start] {
-                    break;
-                }
-                start += 1;
-                offset += 1;
-                old_len -= 1;
-            }
-            while start < end && old_len > 0 {
-                let Some(disk) = self.disk_byte(offset + old_len - 1) else {
-                    break;
-                };
-                if disk != patch.data[end - 1] {
-                    break;
-                }
-                end -= 1;
-                old_len -= 1;
-            }
-            if start == 0
-                && end == patch.data.len()
-                && offset == patch.offset
-                && old_len == patch.old_len
-            {
-                return;
-            }
-            (offset, old_len, patch.data[start..end].to_vec())
+        let Some(mut patch) = self.edits.remove(&key) else {
+            return;
         };
-        let (offset, old_len, data) = trimmed;
-        self.edits.remove(&key);
-        if old_len == 0 && data.is_empty() {
+        let mut offset = patch.offset;
+        let mut old_len = patch.old_len;
+        let (mut start, mut end) = (0usize, patch.data.len());
+        while start < end && old_len > 0 {
+            let Some(disk) = self.disk_byte(offset) else {
+                break;
+            };
+            if disk != patch.data[start] {
+                break;
+            }
+            start += 1;
+            offset += 1;
+            old_len -= 1;
+        }
+        while start < end && old_len > 0 {
+            let Some(disk) = self.disk_byte(offset + old_len - 1) else {
+                break;
+            };
+            if disk != patch.data[end - 1] {
+                break;
+            }
+            end -= 1;
+            old_len -= 1;
+        }
+        patch.data.drain(..start);
+        patch.data.truncate(end - start);
+        if old_len == 0 && patch.data.is_empty() {
+            self.edits_changed();
             return;
         }
         if old_len == 0
             && let Some(next) = self.edits.get_mut(&offset)
         {
-            next.data.splice(0..0, data);
+            if next.data.is_empty() {
+                next.data = patch.data;
+            } else {
+                next.data.splice(0..0, patch.data);
+            }
+            self.edits_changed();
             return;
         }
         self.edits.insert(
@@ -730,9 +841,10 @@ impl Document {
             Patch {
                 offset,
                 old_len,
-                data,
+                data: patch.data,
             },
         );
+        self.edits_changed();
     }
 
     /// Inserts `bytes` at content position `at` as one undo batch.
@@ -803,12 +915,7 @@ impl Document {
             if old != new {
                 let disk = self.disk_span(cursor, 1);
                 self.replace_content(cursor, 1, &[new]);
-                changes.push(Splice {
-                    at: cursor,
-                    removed: vec![old],
-                    inserted: vec![new],
-                    disk,
-                });
+                push_change(&mut changes, cursor, old, new, disk);
             }
             written += 1;
             match half {
@@ -843,9 +950,9 @@ impl Document {
         if self.size == 0 || bytes.is_empty() {
             return 0;
         }
-        let mut changes = Vec::new();
         let mut at = self.head;
         let mut written = 0u64;
+        let mut runs: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
         for &value in bytes {
             if at >= self.size {
                 break;
@@ -854,20 +961,30 @@ impl Document {
                 break;
             };
             if old != value {
-                let disk = self.disk_span(at, 1);
-                self.replace_content(at, 1, &[value]);
-                changes.push(Splice {
-                    at,
-                    removed: vec![old],
-                    inserted: vec![value],
-                    disk,
-                });
+                match runs.last_mut() {
+                    Some((start, removed, inserted)) if *start + removed.len() as u64 == at => {
+                        removed.push(old);
+                        inserted.push(value);
+                    }
+                    _ => runs.push((at, vec![old], vec![value])),
+                }
             }
             at += 1;
             written += 1;
         }
         if written == 0 {
             return 0;
+        }
+        let mut changes = Vec::with_capacity(runs.len());
+        for (start, removed, inserted) in runs {
+            let disk = self.disk_span(start, removed.len() as u64);
+            self.replace_content(start, removed.len() as u64, &inserted);
+            changes.push(Splice {
+                at: start,
+                removed,
+                inserted,
+                disk,
+            });
         }
         self.head = at.min(self.size - 1);
         self.anchor = self.head;
@@ -997,15 +1114,8 @@ impl Document {
     }
 
     /// The pending patches as runs for the host, ascending and disjoint.
-    pub fn runs(&self) -> Vec<Run> {
-        self.edits
-            .values()
-            .map(|patch| Run {
-                offset: patch.offset,
-                length: patch.old_len,
-                data: patch.data.clone(),
-            })
-            .collect()
+    pub fn patches(&self) -> impl Iterator<Item = &Patch> {
+        self.edits.values()
     }
 }
 
@@ -1152,10 +1262,10 @@ mod tests {
         d.rebase();
         d.undo();
         assert!(d.is_dirty());
-        let runs = d.runs();
-        assert_eq!(runs.len(), 1);
-        assert_eq!((runs[0].offset, runs[0].length), (0, 1));
-        assert_eq!(runs[0].data, [0xAA]);
+        let patches: Vec<_> = d.patches().collect();
+        assert_eq!(patches.len(), 1);
+        assert_eq!((patches[0].offset, patches[0].old_len), (0, 1));
+        assert_eq!(patches[0].data, [0xAA]);
         assert_eq!(shown(&d, 0, 1), [0xAA]);
     }
 
@@ -1166,18 +1276,18 @@ mod tests {
         d.overwrite(1, &[0x99]);
         d.clear_cache();
         d.undo();
-        let runs = d.runs();
-        assert_eq!(runs.len(), 1);
-        assert_eq!((runs[0].offset, runs[0].length), (0, 1));
-        assert_eq!(runs[0].data, [0x12]);
+        let patches: Vec<_> = d.patches().collect();
+        assert_eq!(patches.len(), 1);
+        assert_eq!((patches[0].offset, patches[0].old_len), (0, 1));
+        assert_eq!(patches[0].data, [0x12]);
         d.undo();
         assert!(!d.is_dirty());
         d.redo();
         d.redo();
-        let runs = d.runs();
-        assert_eq!(runs.len(), 2);
-        assert_eq!((runs[1].offset, runs[1].length), (1, 1));
-        assert_eq!(runs[1].data, [0x99]);
+        let patches: Vec<_> = d.patches().collect();
+        assert_eq!(patches.len(), 2);
+        assert_eq!((patches[1].offset, patches[1].old_len), (1, 1));
+        assert_eq!(patches[1].data, [0x99]);
         d.store_block(0, vec![0xAB, 0xCD]);
         assert_eq!(shown(&d, 0, 2), [0x12, 0x99]);
     }
@@ -1191,7 +1301,7 @@ mod tests {
         assert_eq!(d.size, 6);
         // Writing the disk value back leaves no edit.
         d.overwrite(0, &[0xFF]);
-        assert_eq!(d.runs().len(), 1);
+        assert_eq!(d.patches().count(), 1);
         d.overwrite(4, &[0xFF, 0xFF]);
         assert!(!d.is_dirty());
     }
@@ -1217,9 +1327,10 @@ mod tests {
         assert_eq!(d.size, 5);
         assert_eq!(d.disk_size, 3);
         assert_eq!(shown(&d, 0, 5), [0x11, 0xAA, 0xBB, 0x22, 0x33]);
-        assert_eq!(d.runs()[0].offset, 1);
-        assert_eq!(d.runs()[0].length, 0);
-        assert_eq!(d.runs()[0].data, [0xAA, 0xBB]);
+        let patches: Vec<_> = d.patches().collect();
+        assert_eq!(patches[0].offset, 1);
+        assert_eq!(patches[0].old_len, 0);
+        assert_eq!(patches[0].data, [0xAA, 0xBB]);
 
         assert!(d.delete(1..3));
         assert_eq!(d.size, 3);
@@ -1361,10 +1472,10 @@ mod tests {
         d.move_to(7, false);
         d.nibble = Nibble::Low;
         d.type_nibbles(&digits("9"));
-        let runs = d.runs();
-        let describe: Vec<(u64, u64, Vec<u8>)> = runs
+        let patches: Vec<_> = d.patches().collect();
+        let describe: Vec<(u64, u64, Vec<u8>)> = patches
             .iter()
-            .map(|run| (run.offset, run.length, run.data.clone()))
+            .map(|patch| (patch.offset, patch.old_len, patch.data.clone()))
             .collect();
         assert_eq!(
             describe,
@@ -1395,6 +1506,83 @@ mod tests {
         assert!(d.undo_len <= UNDO_CHANGES + 1);
         while d.undo() {}
         assert!(!d.is_dirty());
+    }
+
+    #[test]
+    fn typing_runs_merge_into_one_splice_and_respect_the_join_limit() {
+        let mut d = loaded(vec![0xAB; 4]);
+        d.type_nibbles(&digits("1234"));
+        let batch = d.undo.back().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            (
+                batch[0].at,
+                batch[0].removed.as_slice(),
+                batch[0].inserted.as_slice()
+            ),
+            (0, &[0xAB, 0xAB][..], &[0x12, 0x34][..])
+        );
+        assert_eq!(shown(&d, 0, 4), [0x12, 0x34, 0xAB, 0xAB]);
+        d.undo();
+        assert!(!d.is_dirty());
+
+        let mut d = loaded(vec![0u8; 8]);
+        d.type_bytes(b"hello");
+        assert_eq!(d.undo.len(), 1);
+        let batch = d.undo.back().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!((batch[0].at, batch[0].removed.len()), (0, 5));
+        assert_eq!(batch[0].inserted, b"hello");
+        d.undo();
+        assert!(!d.is_dirty());
+
+        let total = UNDO_CHANGES + 64;
+        let mut d = loaded(vec![0u8; total]);
+        let chunk = [7u8; 1024];
+        let mut written = 0usize;
+        while written < total {
+            let take = chunk.len().min(total - written);
+            let done = d.type_bytes(&chunk[..take]) as usize;
+            assert!(done > 0);
+            written += done;
+        }
+        assert_eq!(d.head as usize, total - 1);
+        assert!(d.undo_len <= UNDO_CHANGES);
+        assert!(d.undo.len() <= UNDO_BATCHES);
+        let batch = d.undo.back().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].inserted.len() <= UNDO_CHANGES);
+        assert_eq!(shown(&d, 0, 16), [7; 16]);
+    }
+
+    #[test]
+    fn content_lookups_follow_patches_and_deletions() {
+        let mut d = loaded(vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(d.delete(1..3));
+        assert_eq!(d.size, 6);
+        assert_eq!(shown(&d, 0, 6), [0, 3, 4, 5, 6, 7]);
+        assert_eq!(d.disk_span(0, 1), Some(0));
+        assert_eq!(d.disk_span(1, 1), Some(3));
+        assert_eq!(d.disk_span(0, 2), None);
+        assert_eq!(d.content_byte(1), Some(3));
+        assert_eq!(d.missing_block(0..2), None);
+
+        d.insert(1, &[9]);
+        assert_eq!(shown(&d, 0, 7), [0, 9, 3, 4, 5, 6, 7]);
+        assert_eq!(d.disk_span(0, 1), Some(0));
+        assert_eq!(d.disk_span(1, 1), None);
+        assert_eq!(d.disk_span(2, 1), Some(3));
+        assert_eq!(d.content_byte(1), Some(9));
+        d.clear_cache();
+        let mut marks = vec![0u8; 4];
+        d.missing(0, &mut marks);
+        assert_eq!(marks, [1, 0, 1, 1]);
+        d.store_block(0, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        d.undo();
+        assert_eq!(shown(&d, 0, 6), [0, 3, 4, 5, 6, 7]);
+        d.undo();
+        assert_eq!(shown(&d, 0, 8), [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]

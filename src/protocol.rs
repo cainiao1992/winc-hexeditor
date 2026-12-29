@@ -1,13 +1,13 @@
 //! The Winc session: page lifecycle, canvas frames, ranged reads and patched saves.
 
-use crate::model::{self, Column, Document, Nibble, ROW, Run, ascii, hex_text};
-use crate::render::{Colors, Frame, Layout, Scene, blank, draw};
+use crate::model::{self, Column, Document, Nibble, ROW, ascii, hex_text};
+use crate::render::{Colors, Frame, Layout, Scene, draw, paint};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use winc_plugin::{Call, Cancel, Fault, Handler, Host, Reply, RpcError, wire};
+use winc_plugin::{Call, Cancel, Fault, Handler, Host, Lane, Plan, Reply, RpcError, wire};
 
 pub const PAGE: &str = "hex";
 /// The canvas node's id within the page.
@@ -38,6 +38,17 @@ const FONT_SIZE: f32 = 13.0;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
+const REMOTE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often a file is probed for external changes: local files often, remote
+/// files rarely so an idle page does not keep a connection busy.
+fn probe_interval(file: &Value) -> Duration {
+    if file["remote"].is_object() {
+        REMOTE_PROBE_INTERVAL
+    } else {
+        PROBE_INTERVAL
+    }
+}
 
 pub fn fault_key(fault: Fault) -> &'static str {
     match fault {
@@ -150,6 +161,9 @@ struct Mount {
     reported_dirty: bool,
     /// Whether the current dirty flag has been reported at all.
     reported: bool,
+    /// Whether a save is writing this page, which keeps the document stable
+    /// while the save releases the mount lock between requests.
+    saving: bool,
 }
 
 struct Snapshot {
@@ -165,16 +179,24 @@ struct Snapshot {
     report: Option<(u64, bool)>,
 }
 
+type MountRef = Arc<Mutex<Mount>>;
+
 #[derive(Default)]
 struct State {
     look: Arc<Look>,
-    mounts: HashMap<u64, Mount>,
+    mounts: HashMap<u64, MountRef>,
 }
 
-/// The plugin: one mutex over the whole state.
+/// The plugin: a short lock over the page map, one lock per page and a
+/// reusable frame buffer.
 #[derive(Default)]
 pub struct Plugin {
     state: Mutex<State>,
+    frame: Mutex<Vec<u8>>,
+}
+
+fn lock_mount(mount: &Mutex<Mount>) -> MutexGuard<'_, Mount> {
+    mount.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Sends the `winc/setDirty` state of a page.
@@ -238,14 +260,14 @@ fn blocks_spanned(range: &Range<u64>) -> u64 {
 }
 
 /// The byte length of the JSON array `patch_edits` would produce.
-fn patch_body_len(runs: &[Run]) -> usize {
-    if runs.is_empty() {
-        return 2;
-    }
-    let mut len = 2 + runs.len() - 1;
-    for run in runs {
-        let base64 = run.data.len().div_ceil(3) * 4;
-        len += 33 + base64 + decimal_digits(run.length) + decimal_digits(run.offset);
+fn patch_body_len(doc: &Document) -> usize {
+    let mut len = 2;
+    for (count, patch) in doc.patches().enumerate() {
+        if count > 0 {
+            len += 1;
+        }
+        let base64 = patch.data.len().div_ceil(3) * 4;
+        len += 33 + base64 + decimal_digits(patch.old_len) + decimal_digits(patch.offset);
     }
     len
 }
@@ -263,13 +285,13 @@ fn decimal_digits(value: u64) -> usize {
 /// The `edits` array of a patch: patches ascending and disjoint, offsets
 /// referring to the file before the save. `length` 0 inserts, empty data
 /// deletes.
-fn patch_edits(runs: &[Run]) -> Vec<Value> {
-    runs.iter()
-        .map(|run| {
+fn patch_edits(doc: &Document) -> Vec<Value> {
+    doc.patches()
+        .map(|patch| {
             json!({
-                "offset": run.offset,
-                "length": run.length,
-                "base64": wire::encode(&run.data),
+                "offset": patch.offset,
+                "length": patch.old_len,
+                "base64": wire::encode(&patch.data),
             })
         })
         .collect()
@@ -289,6 +311,35 @@ fn clipboard_text(bytes: &[u8], column: Column) -> String {
 impl Plugin {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mount(&self, tab: u64) -> Result<MountRef, RpcError> {
+        self.lock().mounts.get(&tab).cloned().ok_or_else(stale)
+    }
+
+    /// Sizes a page's document from the disk on its first request.
+    fn ensure_opened(
+        &self,
+        host: &Host,
+        tab: u64,
+        mount: &mut Mount,
+        cancel: &Cancel,
+    ) -> Result<(), RpcError> {
+        if mount.disk.is_some() {
+            return Ok(());
+        }
+        let file = mount.file.clone();
+        match self.read_range(host, tab, &file, 0, 1, cancel) {
+            Ok((_, length, _)) => {
+                mount.disk = Some(length);
+                mount.doc.reset(length);
+                mount.line = 0;
+                mount.probed = Some(Instant::now());
+                Ok(())
+            }
+            Err(e) if e.code() == CONFLICT => self.reconcile(host, tab, mount, cancel),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reads `length` bytes at `offset` from the host. Returns the bytes, the
@@ -480,7 +531,10 @@ impl Plugin {
         if mount.disk.is_none() {
             return Ok(false);
         }
-        if mount.probed.is_some_and(|at| at.elapsed() < PROBE_INTERVAL) {
+        if mount
+            .probed
+            .is_some_and(|at| at.elapsed() < probe_interval(&mount.file))
+        {
             return Ok(false);
         }
         mount.probed = Some(Instant::now());
@@ -872,27 +926,9 @@ impl Plugin {
             .line_height
             .map(|lh| lh * draw_scale)
             .unwrap_or(font.line_height);
+        let mount = self.mount(tab)?;
         let (snapshot, clipboard) = {
-            let mut state = self.lock();
-            let Some(mount) = state.mounts.get_mut(&tab) else {
-                return Err(stale());
-            };
-            // The first frame sizes the document from the disk.
-            if mount.disk.is_none() {
-                let file = mount.file.clone();
-                match self.read_range(host, tab, &file, 0, 1, cancel) {
-                    Ok((_, length, _)) => {
-                        mount.disk = Some(length);
-                        mount.doc.reset(length);
-                        mount.line = 0;
-                        mount.probed = Some(Instant::now());
-                    }
-                    Err(e) if e.code() == CONFLICT => self.reconcile(host, tab, mount, cancel)?,
-                    Err(e) => return Err(e),
-                }
-            } else {
-                self.probe(host, tab, mount, cancel)?;
-            }
+            let mut mount = lock_mount(&mount);
             let fit = |size: u64| {
                 Layout::fit(
                     width,
@@ -906,81 +942,99 @@ impl Plugin {
             let mut layout = fit(mount.doc.size);
             let mut layout_size = mount.doc.size;
             let mut clipboard: Option<String> = None;
-            let mut follow = false;
-            for event in events {
+            if !mount.saving {
+                if mount.disk.is_none() {
+                    self.ensure_opened(host, tab, &mut mount, cancel)?;
+                } else {
+                    self.probe(host, tab, &mut mount, cancel)?;
+                }
                 if mount.doc.size != layout_size {
                     layout_size = mount.doc.size;
                     layout = fit(layout_size);
                 }
-                let before = (mount.doc.head, mount.doc.size);
-                match event["type"].as_str().unwrap_or_default() {
-                    "down" => {
-                        mount.focused = true;
-                        // Event positions are logical pixels; the layout is in
-                        // picture pixels.
-                        let (x, y) = (
-                            event["x"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
-                            event["y"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
-                        );
-                        let line = mount.line;
-                        let size = mount.doc.size;
-                        if let Some((at, column)) = layout.byte_at(x, y, line, size) {
-                            mount.doc.column = column;
-                            mount.doc.move_to(at, false);
-                            if column == Column::Hex {
-                                mount.doc.nibble = layout.nibble_at(x, at);
+                let mut follow = false;
+                for event in events {
+                    if mount.doc.size != layout_size {
+                        layout_size = mount.doc.size;
+                        layout = fit(layout_size);
+                    }
+                    let before = (mount.doc.head, mount.doc.size);
+                    match event["type"].as_str().unwrap_or_default() {
+                        "down" => {
+                            mount.focused = true;
+                            // Event positions are logical pixels; the layout is in
+                            // picture pixels.
+                            let (x, y) = (
+                                event["x"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
+                                event["y"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
+                            );
+                            let line = mount.line;
+                            let size = mount.doc.size;
+                            if let Some((at, column)) = layout.byte_at(x, y, line, size) {
+                                mount.doc.column = column;
+                                mount.doc.move_to(at, false);
+                                if column == Column::Hex {
+                                    mount.doc.nibble = layout.nibble_at(x, at);
+                                }
                             }
                         }
-                    }
-                    "move" if event["buttons"].as_array().is_some_and(|b| !b.is_empty()) => {
-                        let (x, y) = (
-                            event["x"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
-                            event["y"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
-                        );
-                        let line = mount.line;
-                        let size = mount.doc.size;
-                        if let Some((at, _)) = layout.byte_at(x, y, line, size) {
-                            mount.doc.move_to(at, true);
+                        "move" if event["buttons"].as_array().is_some_and(|b| !b.is_empty()) => {
+                            let (x, y) = (
+                                event["x"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
+                                event["y"].as_f64().unwrap_or(0.0) as f32 * draw_scale,
+                            );
+                            let line = mount.line;
+                            let size = mount.doc.size;
+                            if let Some((at, _)) = layout.byte_at(x, y, line, size) {
+                                mount.doc.move_to(at, true);
+                            }
                         }
-                    }
-                    "wheel" => {
-                        let dy = event["dy"].as_f64().unwrap_or(0.0);
-                        let shift = event["modifiers"]
-                            .as_array()
-                            .is_some_and(|m| m.iter().any(|v| v == "shift"));
-                        if !shift {
-                            let last = mount.doc.size.div_ceil(ROW).saturating_sub(1);
-                            let delta = (dy / 40.0).round() as i64;
-                            mount.line = (mount.line as i64 + delta).clamp(0, last as i64) as u64;
+                        "wheel" => {
+                            let dy = event["dy"].as_f64().unwrap_or(0.0);
+                            let shift = event["modifiers"]
+                                .as_array()
+                                .is_some_and(|m| m.iter().any(|v| v == "shift"));
+                            if !shift {
+                                let last = mount.doc.size.div_ceil(ROW).saturating_sub(1);
+                                let delta = (dy / 40.0).round() as i64;
+                                mount.line =
+                                    (mount.line as i64 + delta).clamp(0, last as i64) as u64;
+                            }
                         }
+                        "pinch" => {}
+                        "key" => self.key(host, tab, &mut mount, event, layout.rows(), cancel)?,
+                        "edit" => {
+                            clipboard =
+                                self.edit(host, tab, &mut mount, event, copy_cap, cancel)?;
+                        }
+                        "cancel" => {}
+                        _ => {}
                     }
-                    "pinch" => {}
-                    "key" => self.key(host, tab, mount, event, layout.rows(), cancel)?,
-                    "edit" => {
-                        clipboard = self.edit(host, tab, mount, event, copy_cap, cancel)?;
+                    if (mount.doc.head, mount.doc.size) != before {
+                        follow = true;
                     }
-                    "cancel" => {}
-                    _ => {}
+                    cancel.check()?;
                 }
-                if (mount.doc.head, mount.doc.size) != before {
-                    follow = true;
+                let rows = layout.rows().max(1);
+                if follow {
+                    let row = mount.doc.head / ROW;
+                    if row < mount.line {
+                        mount.line = row;
+                    } else if row >= mount.line + rows {
+                        mount.line = row + 1 - rows;
+                    }
                 }
-                cancel.check()?;
+                let last_row = mount.doc.size.div_ceil(ROW).saturating_sub(1);
+                mount.line = mount.line.min(last_row);
+                self.load_visible(host, tab, &mut mount, rows, cancel)?;
+                let last_row = mount.doc.size.div_ceil(ROW).saturating_sub(1);
+                mount.line = mount.line.min(last_row);
+            } else {
+                let last_row = mount.doc.size.div_ceil(ROW).saturating_sub(1);
+                mount.line = mount.line.min(last_row);
             }
             let rows = layout.rows().max(1);
-            if follow {
-                let row = mount.doc.head / ROW;
-                if row < mount.line {
-                    mount.line = row;
-                } else if row >= mount.line + rows {
-                    mount.line = row + 1 - rows;
-                }
-            }
             let last_row = mount.doc.size.div_ceil(ROW).saturating_sub(1);
-            mount.line = mount.line.min(last_row);
-            self.load_visible(host, tab, mount, rows, cancel)?;
-            let last_row = mount.doc.size.div_ceil(ROW).saturating_sub(1);
-            mount.line = mount.line.min(last_row);
 
             let first = mount.line * ROW;
             let visible = rows.min(last_row.saturating_sub(mount.line) + 1).max(1);
@@ -1028,7 +1082,12 @@ impl Plugin {
             missing: &snapshot.missing,
             focused: snapshot.focused,
         };
-        let mut rgba = blank(width, height, look.colors.background);
+        let mut rgba = {
+            let mut buffer = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut rgba = std::mem::take(&mut *buffer);
+            paint(&mut rgba, width, height, look.colors.background);
+            rgba
+        };
         let mut frame = Frame {
             rgba: &mut rgba,
             width,
@@ -1048,12 +1107,14 @@ impl Plugin {
         if let Some(text) = &clipboard {
             result["clipboard"] = json!(text);
         }
+        *self.frame.lock().unwrap_or_else(PoisonError::into_inner) = rgba;
         Ok(result)
     }
 
     /// Saves through `winc/writeFile`. All edits go in one `edits` patch when
     /// they fit the request body limit; larger change sets stream the whole
-    /// file in chunks when the file is within the host's inline limit.
+    /// file in chunks when the file is within the host's inline limit, and so
+    /// does a host that rejects `edits` (Winc 0.4.0).
     fn save(&self, host: &Host, params: &Value, cancel: &Cancel) -> Reply {
         require(params["page"] == json!(PAGE))?;
         let tab = number(&params["tab"])?;
@@ -1064,6 +1125,30 @@ impl Plugin {
             .to_owned();
         let file = location(params);
         require(file["path"].is_string() || file["remote"].is_object())?;
+
+        let mount = self.mount(tab)?;
+        {
+            let mut mount = lock_mount(&mount);
+            if mount.saving {
+                return Err(Fault::Busy.into());
+            }
+            mount.saving = true;
+        }
+        let result = self.write_save(host, tab, &mount, &file, &token, cancel);
+        let mut mount = lock_mount(&mount);
+        mount.saving = false;
+        result
+    }
+
+    fn write_save(
+        &self,
+        host: &Host,
+        tab: u64,
+        mount: &Mutex<Mount>,
+        file: &Value,
+        token: &str,
+        cancel: &Cancel,
+    ) -> Reply {
         let limits = host.init().capabilities()["limits"].clone();
         let body_limit = limits["messageOther"]
             .as_u64()
@@ -1072,69 +1157,96 @@ impl Plugin {
             .as_u64()
             .or_else(|| limits["documentBytes"].as_u64())
             .unwrap_or(DEFAULT_INLINE_FILE);
-
-        let mut state = self.lock();
-        let Some(mount) = state.mounts.get_mut(&tab) else {
-            return Err(stale());
+        let (mode, size) = {
+            let mut mount = lock_mount(mount);
+            self.ensure_opened(host, tab, &mut mount, cancel)?;
+            let file_body = serde_json::to_string(file)
+                .map(|text| text.len())
+                .unwrap_or(0);
+            let body = patch_body_len(&mount.doc) + file_body + token.len() + 128;
+            (
+                save_mode(body, mount.doc.size, body_limit, inline_file),
+                mount.doc.size,
+            )
         };
-        let runs = mount.doc.runs();
-        let size = mount.doc.size;
-        let file_body = serde_json::to_string(&file)
-            .map(|text| text.len())
-            .unwrap_or(0);
-        let body = patch_body_len(&runs) + file_body + token.len() + 128;
-        let mode = save_mode(body, size, body_limit, inline_file);
         match mode {
             SaveMode::Patch => {
+                let edits = patch_edits(&lock_mount(mount).doc);
                 let mut write = file.clone();
                 write["saveToken"] = json!(token);
-                write["edits"] = Value::Array(patch_edits(&runs));
+                write["edits"] = Value::Array(edits);
                 let reply = host.request("winc/writeFile", write, WRITE_TIMEOUT, cancel);
                 match reply {
                     Ok(_) => {}
                     Err(e) if e.code() == CONFLICT => {
-                        self.abandon(host, tab, mount);
+                        let mut mount = lock_mount(mount);
+                        self.abandon(host, tab, &mut mount);
                         return Err(stale());
+                    }
+                    Err(e) if e.code() == Fault::Invalid.code() => {
+                        if size > inline_file {
+                            return Err(RpcError::new(Fault::Limit.code(), "saveTooLarge"));
+                        }
+                        self.stream_save(host, tab, mount, file, token, cancel)?;
                     }
                     Err(e) => return Err(e),
                 }
             }
-            SaveMode::Chunks => {
-                let mut offset = 0u64;
-                loop {
-                    let end = (offset + WRITE_CHUNK as u64).min(size);
-                    let bytes = self.read_bytes(host, tab, mount, offset..end, cancel)?;
-                    require(bytes.len() as u64 == end - offset)?;
-                    let mut write = file.clone();
-                    write["saveToken"] = json!(token);
-                    write["offset"] = json!(offset);
-                    write["length"] = json!(size);
-                    write["base64"] = json!(wire::encode(&bytes));
-                    let reply = host.request("winc/writeFile", write, WRITE_TIMEOUT, cancel);
-                    match reply {
-                        Ok(_) => {}
-                        Err(e) if e.code() == CONFLICT => {
-                            self.abandon(host, tab, mount);
-                            return Err(stale());
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    offset = end;
-                    if offset >= size {
-                        break;
-                    }
-                    cancel.check()?;
-                }
-            }
+            SaveMode::Chunks => self.stream_save(host, tab, mount, file, token, cancel)?,
             SaveMode::TooLarge => {
                 return Err(RpcError::new(Fault::Limit.code(), "saveTooLarge"));
             }
         }
+        let mut mount = lock_mount(mount);
         mount.doc.rebase();
         mount.disk = Some(mount.doc.size);
-        mount.file = file;
+        mount.file = file.clone();
         mount.reported = false;
         Ok(json!(true))
+    }
+
+    /// Streams the whole content in `winc/writeFile` chunks. The mount lock is
+    /// released around each write request so frames keep rendering while a
+    /// large file is written; `saving` keeps the document from changing.
+    fn stream_save(
+        &self,
+        host: &Host,
+        tab: u64,
+        mount: &Mutex<Mount>,
+        file: &Value,
+        token: &str,
+        cancel: &Cancel,
+    ) -> Result<(), RpcError> {
+        let size = lock_mount(mount).doc.size;
+        let mut offset = 0u64;
+        loop {
+            let end = (offset + WRITE_CHUNK as u64).min(size);
+            let bytes = {
+                let mut mount = lock_mount(mount);
+                self.read_bytes(host, tab, &mut mount, offset..end, cancel)?
+            };
+            require(bytes.len() as u64 == end - offset)?;
+            let mut write = file.clone();
+            write["saveToken"] = json!(token);
+            write["offset"] = json!(offset);
+            write["length"] = json!(size);
+            write["base64"] = json!(wire::encode(&bytes));
+            match host.request("winc/writeFile", write, WRITE_TIMEOUT, cancel) {
+                Ok(_) => {}
+                Err(e) if e.code() == CONFLICT => {
+                    let mut mount = lock_mount(mount);
+                    self.abandon(host, tab, &mut mount);
+                    return Err(stale());
+                }
+                Err(e) => return Err(e),
+            }
+            offset = end;
+            if offset >= size {
+                break;
+            }
+            cancel.check()?;
+        }
+        Ok(())
     }
 
     /// Drops the edits after a failed write because the file changed on disk.
@@ -1159,24 +1271,27 @@ impl Plugin {
 
 impl Handler for Plugin {
     fn notify(&self, host: &Host, method: &str, params: Value) {
-        let mut state = self.lock();
         match method {
             "winc/initialize" => {
-                state.look = Arc::new(Look::parse(&params["appearance"]));
+                self.lock().look = Arc::new(Look::parse(&params["appearance"]));
             }
             "winc/appearanceChanged" => {
-                state.look = Arc::new(Look::parse(&params));
+                self.lock().look = Arc::new(Look::parse(&params));
             }
             "winc/pageOpened" => {
                 let Ok(tab) = number(&params["tab"]) else {
                     return;
                 };
-                if params["page"].as_str() != Some(PAGE) || state.mounts.contains_key(&tab) {
+                if params["page"].as_str() != Some(PAGE) {
+                    return;
+                }
+                let mut state = self.lock();
+                if state.mounts.contains_key(&tab) {
                     return;
                 }
                 state.mounts.insert(
                     tab,
-                    Mount {
+                    Arc::new(Mutex::new(Mount {
                         file: location(&params),
                         doc: Document::new(0),
                         line: 0,
@@ -1186,7 +1301,8 @@ impl Handler for Plugin {
                         version: 0,
                         reported_dirty: false,
                         reported: false,
-                    },
+                        saving: false,
+                    })),
                 );
                 drop(state);
                 // The canvas node only exists once the page has rendered.
@@ -1207,25 +1323,37 @@ impl Handler for Plugin {
             }
             "winc/pageClosed" => {
                 if let Ok(tab) = number(&params["tab"]) {
-                    state.mounts.remove(&tab);
+                    self.lock().mounts.remove(&tab);
                 }
             }
             "winc/pageMoved" => {
-                if let Ok(tab) = number(&params["tab"])
-                    && let Some(mount) = state.mounts.get_mut(&tab)
-                {
-                    mount.file = location(&params);
+                let mount = number(&params["tab"])
+                    .ok()
+                    .and_then(|tab| self.lock().mounts.get(&tab).cloned());
+                if let Some(mount) = mount {
+                    lock_mount(&mount).file = location(&params);
                 }
             }
-            "winc/focused" => {
-                if params["page"].as_str() == Some(PAGE)
-                    && let Ok(tab) = number(&params["tab"])
-                    && let Some(mount) = state.mounts.get_mut(&tab)
-                {
-                    mount.focused = params["id"].as_str() == Some(NODE);
+            "winc/focused" if params["page"].as_str() == Some(PAGE) => {
+                let mount = number(&params["tab"])
+                    .ok()
+                    .and_then(|tab| self.lock().mounts.get(&tab).cloned());
+                if let Some(mount) = mount {
+                    lock_mount(&mount).focused = params["id"].as_str() == Some(NODE);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn plan(&self, method: &str) -> Plan {
+        match method {
+            "winc/save" => Plan {
+                lane: Lane::Background,
+                group: "save",
+                credit: 4,
+            },
+            _ => Plan::default(),
         }
     }
 
@@ -1241,5 +1369,20 @@ impl Handler for Plugin {
             "winc/save" => self.save(host, &p, &call.cancel),
             _ => Err(Fault::Method.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_files_are_probed_less_often() {
+        assert_eq!(probe_interval(&json!({"path": "/tmp/a"})), PROBE_INTERVAL);
+        assert_eq!(
+            probe_interval(&json!({"remote": {"host": "example"}})),
+            REMOTE_PROBE_INTERVAL
+        );
+        assert!(REMOTE_PROBE_INTERVAL > PROBE_INTERVAL);
     }
 }

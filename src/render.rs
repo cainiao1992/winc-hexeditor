@@ -4,6 +4,7 @@
 use crate::font::{Font, GLYPH_LIMIT, Glyph, GlyphKey};
 use crate::model::{Column, Nibble, ROW, ascii};
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, PoisonError};
 use ttf_parser::{Face as Parsed, GlyphId, OutlineBuilder};
@@ -63,22 +64,25 @@ impl Colors {
 
 /// Offset column digits: at least 8, enough for the largest offset.
 pub fn offset_digits(size: u64) -> usize {
-    format!("{size:x}").len().max(8)
+    let digits = 16 - (size.leading_zeros() / 4) as usize;
+    digits.max(8)
 }
 
 const PAD: f32 = 8.0;
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 impl Font {
-    /// Draws `text` with the baseline origin at `(x, y)`, one cell per character.
+    /// Draws `text` with the baseline origin at `at`, one cell per character.
     pub fn draw(
         &self,
         face: &Parsed,
+        glyphs: &mut HashMap<GlyphKey, Arc<Glyph>>,
         frame: &mut Frame,
-        x: f32,
-        y: f32,
+        at: (f32, f32),
         text: &str,
         colour: [u8; 3],
     ) {
+        let (x, y) = at;
         for (index, c) in text.chars().enumerate() {
             let pen = x + index as f32 * self.cell;
             let base_x = pen.floor();
@@ -87,20 +91,16 @@ impl Font {
             let fy = (((y - base_y) * 4.0).round().clamp(0.0, 3.0)) as u8;
             let id = face.glyph_index(c).unwrap_or(GlyphId(0));
             let key = GlyphKey { id: id.0, fx, fy };
-            let cached = self
-                .glyphs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&key)
-                .cloned();
-            let glyph = cached.unwrap_or_else(|| {
-                let glyph = Arc::new(rasterize(face, self, id, base_x, base_y, fx, fy));
-                let mut cache = self.glyphs.lock().unwrap_or_else(PoisonError::into_inner);
-                if cache.len() < GLYPH_LIMIT {
-                    cache.insert(key, glyph.clone());
+            let glyph = match glyphs.get(&key) {
+                Some(glyph) => glyph.clone(),
+                None => {
+                    let glyph = Arc::new(rasterize(face, self, id, base_x, base_y, fx, fy));
+                    if glyphs.len() < GLYPH_LIMIT {
+                        glyphs.insert(key, glyph.clone());
+                    }
+                    glyph
                 }
-                glyph
-            });
+            };
             if glyph.width == 0 {
                 continue;
             }
@@ -368,10 +368,30 @@ pub struct Frame<'a> {
     pub height: u32,
 }
 
-/// A frame buffer filled with `colour`.
-pub fn blank(width: u32, height: u32, colour: [u8; 3]) -> Vec<u8> {
+/// Fills `rgba` with a `width` × `height` picture of `colour`, reusing its buffer.
+pub fn paint(rgba: &mut Vec<u8>, width: u32, height: u32, colour: [u8; 3]) {
+    let len = (width as usize) * (height as usize) * 4;
+    rgba.clear();
+    rgba.resize(len, 0);
+    if len < 4 {
+        return;
+    }
     let pixel = [colour[0], colour[1], colour[2], 255];
-    vec![pixel; (width as usize) * (height as usize)].into_flattened()
+    rgba[..4].copy_from_slice(&pixel);
+    let mut filled = 4;
+    while filled < len {
+        let take = filled.min(len - filled);
+        rgba.copy_within(..take, filled);
+        filled += take;
+    }
+}
+
+/// A frame buffer filled with `colour`.
+#[cfg(test)]
+pub fn blank(width: u32, height: u32, colour: [u8; 3]) -> Vec<u8> {
+    let mut rgba = Vec::new();
+    paint(&mut rgba, width, height, colour);
+    rgba
 }
 
 impl Frame<'_> {
@@ -419,6 +439,7 @@ pub fn draw(frame: &mut Frame, scene: &Scene, font: &Font, line_height: f32) -> 
         digits,
     );
     let face = font.face();
+    let mut glyphs = font.glyphs.lock().unwrap_or_else(PoisonError::into_inner);
     let selection = scene.selection.clone();
     let multi = selection.end - selection.start > 1;
     let last_row = scene.size.div_ceil(ROW).saturating_sub(1);
@@ -429,6 +450,7 @@ pub fn draw(frame: &mut Frame, scene: &Scene, font: &Font, line_height: f32) -> 
     } else {
         Column::Hex
     };
+    let mut offset_buf = [b'0'; 16];
     for row in scene.line..(scene.line + rows).min(last_row + 1) {
         let index = row - scene.line;
         if layout.row_top(index) >= frame.height as f32 {
@@ -442,13 +464,18 @@ pub fn draw(frame: &mut Frame, scene: &Scene, font: &Font, line_height: f32) -> 
         }
         let from = (index * ROW) as usize;
         let bytes = &scene.rows[from..from + count];
-        let offset = format!("{:0width$x}", start, width = digits);
+        let mut value = start;
+        for slot in offset_buf[..digits].iter_mut().rev() {
+            *slot = HEX_DIGITS[(value & 0xF) as usize];
+            value >>= 4;
+        }
+        let offset = std::str::from_utf8(&offset_buf[..digits]).expect("hex digits");
         font.draw(
             &face,
+            &mut glyphs,
             frame,
-            layout.offset_x,
-            baseline,
-            &offset,
+            (layout.offset_x, baseline),
+            offset,
             scene.colors.text_muted,
         );
         for (i, &byte) in bytes.iter().enumerate() {
@@ -483,9 +510,10 @@ pub fn draw(frame: &mut Frame, scene: &Scene, font: &Font, line_height: f32) -> 
                 }
             }
             let missing = scene.missing.get(from + i).copied().unwrap_or(0) != 0;
+            let printable = ascii(byte);
             let colour = if missing {
                 scene.colors.text_muted
-            } else if ascii(byte).is_some() {
+            } else if printable.is_some() {
                 scene.colors.text
             } else {
                 scene.colors.text_dim
@@ -499,15 +527,29 @@ pub fn draw(frame: &mut Frame, scene: &Scene, font: &Font, line_height: f32) -> 
                 pair_buf[1] = digits[(byte & 0x0f) as usize];
                 std::str::from_utf8(&pair_buf).expect("hex digits")
             };
-            font.draw(&face, frame, layout.hex_at(at), baseline, pair, colour);
+            font.draw(
+                &face,
+                &mut glyphs,
+                frame,
+                (layout.hex_at(at), baseline),
+                pair,
+                colour,
+            );
             if ascii_fits {
                 let glyph_buf = [byte];
-                let glyph = if ascii(byte).is_some() {
+                let glyph = if printable.is_some() {
                     std::str::from_utf8(&glyph_buf).expect("ASCII")
                 } else {
                     "·"
                 };
-                font.draw(&face, frame, layout.ascii_at(at), baseline, glyph, colour);
+                font.draw(
+                    &face,
+                    &mut glyphs,
+                    frame,
+                    (layout.ascii_at(at), baseline),
+                    glyph,
+                    colour,
+                );
             }
         }
     }
@@ -530,6 +572,30 @@ mod tests {
 
     fn font() -> Font {
         crate::font::font_at(None, 26.0).expect("the platform monospace font")
+    }
+
+    #[test]
+    fn offset_digits_counts_hex_digits_with_a_floor_of_eight() {
+        assert_eq!(offset_digits(0), 8);
+        assert_eq!(offset_digits(0xff), 8);
+        assert_eq!(offset_digits(0xffff_ffff), 8);
+        assert_eq!(offset_digits(0x1_0000_0000), 9);
+        assert_eq!(offset_digits(u64::MAX), 16);
+    }
+
+    #[test]
+    fn paint_reuses_a_buffer_and_fills_it_with_the_colour() {
+        let mut rgba = vec![9u8; 64];
+        paint(&mut rgba, 3, 2, [1, 2, 3]);
+        assert_eq!(rgba.len(), 24);
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [1, 2, 3, 255])
+        );
+        paint(&mut rgba, 1, 1, [4, 5, 6]);
+        assert_eq!(rgba, [4, 5, 6, 255]);
     }
 
     #[test]

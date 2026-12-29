@@ -52,6 +52,7 @@ struct Winc {
     reads: Vec<Value>,
     pending: Vec<u8>,
     next: u64,
+    edits: bool,
 }
 
 impl Drop for Winc {
@@ -109,6 +110,7 @@ impl Winc {
             reads: Vec::new(),
             pending: Vec::new(),
             next: 0,
+            edits: true,
         };
         winc.notify(
             "winc/initialize",
@@ -169,6 +171,13 @@ impl Winc {
             Some("winc/writeFile") => {
                 let params = &message["params"];
                 self.writes.push(params.clone());
+                if params.get("edits").is_some() && !self.edits {
+                    self.send(&json!({
+                        "jsonrpc": "2.0", "id": message["id"],
+                        "error": {"code": -32602, "message": "invalid params"}
+                    }));
+                    return;
+                }
                 let done = if let Some(edits) = params.get("edits").and_then(Value::as_array) {
                     let mut out = Vec::new();
                     let mut cursor = 0usize;
@@ -479,6 +488,30 @@ fn external_changes_reload_clean_files_and_drop_dirty_edits() {
     assert!(winc.reads.iter().any(|read| read["length"] == 2048));
     assert_eq!(winc.save(), true);
     assert_eq!(winc.last_edits(), &json!([]));
+}
+
+#[test]
+fn a_host_without_ranged_patches_gets_whole_file_chunks() {
+    let mut winc = Winc::open("no-edits", vec![0x11, 0x22, 0x33, 0x44]);
+    winc.edits = false;
+    winc.picture(vec![], 1200, 800, 1.0);
+    winc.picture(vec![key("A"), key("B")], 1200, 800, 1.0);
+    assert_eq!(winc.save(), true);
+
+    assert_eq!(winc.writes.len(), 2);
+    assert!(winc.writes[0].get("edits").is_some());
+    let write = &winc.writes[1];
+    assert!(write.get("edits").is_none());
+    assert_eq!(write["saveToken"], "1:7");
+    assert_eq!(write["offset"], 0);
+    assert_eq!(write["length"], 4);
+    assert_eq!(
+        wire::decode(write["base64"].as_str().unwrap()).unwrap(),
+        [0xAB, 0x22, 0x33, 0x44]
+    );
+    assert_eq!(winc.disk, [0xAB, 0x22, 0x33, 0x44]);
+    assert_eq!(winc.save(), true);
+    assert_eq!(winc.disk, [0xAB, 0x22, 0x33, 0x44]);
 }
 
 #[test]
