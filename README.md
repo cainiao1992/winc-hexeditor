@@ -22,6 +22,11 @@ mkdir -p plugins/hexeditor/.winc-bin
 cp target/release/winc-hexeditor plugins/hexeditor/.winc-bin/
 ```
 
+## Releasing
+
+Push a `v<version>` tag. GitHub Actions builds the six platform archives, publishes them as a
+GitHub release, and records their URLs, sizes and SHA-256 digests in `plugins/hexeditor/plugin.json`.
+
 ## License
 
 MIT.
