@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Add a Data Inspector panel to the right of the byte columns, showing the selected bytes (or the
+  cursor byte when the selection is shorter than two bytes) as binary, octal, signed and unsigned
+  integers, LEB128, half and full floats, a GUID and text in ASCII, UTF-8, UTF-16, GB18030, BIG5
+  and SHIFT-JIS, with a Little Endian toggle.
+- Fall back to the platform's CJK fonts for glyphs the editor font lacks, so Chinese interface text
+  and decoded CJK characters render instead of boxes.
+- Clicks to the right of the hex and ASCII columns no longer hit the last byte of the row.
+
 ## 0.2.3
 
 - Require Winc 0.4.1 or later for ranged reads and writes, canvas editing commands and `openWithOnly`.

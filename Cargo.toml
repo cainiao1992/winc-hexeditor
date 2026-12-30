@@ -12,6 +12,7 @@ path = "src/main.rs"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 ab_glyph_rasterizer = "0.1"
+encoding_rs = "0.8"
 winc-plugin = { git = "https://github.com/DEEIX-AI/winc-plugins", rev = "7c8a650650c78c99c43584d410594789db39d86e" }
 
 [profile.release]

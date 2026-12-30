@@ -1,6 +1,11 @@
 {
   "plugin.name": "Hex Editor",
   "plugin.description": "Edit binary files with a hexadecimal and ASCII view, undo, redo, clipboard and ranged saves.",
+  "dataInspector": "Data Inspector",
+  "littleEndian": "Little Endian",
+  "bigEndian": "Big Endian",
+  "endOfFile": "End of File",
+  "bytesSelected": "{n} bytes selected",
   "externalChange": "The file changed on disk. Reload it from disk or keep your edits.",
   "externalTitle": "The file changed on disk",
   "reloadFromDisk": "Reload from disk",

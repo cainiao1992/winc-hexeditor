@@ -1,4 +1,5 @@
 mod font;
+mod inspect;
 mod model;
 mod protocol;
 mod render;

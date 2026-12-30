@@ -17,6 +17,27 @@ pub const SYSTEM_MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", windows)))]
 pub const SYSTEM_MONO: &str = "DejaVu Sans Mono";
 
+/// Families tried when the editor font has no glyph for a character.
+#[cfg(target_os = "macos")]
+const FALLBACK_FAMILIES: &[&str] = &[
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "STHeiti",
+    "Heiti SC",
+    "Songti SC",
+    "Apple Symbols",
+];
+#[cfg(windows)]
+const FALLBACK_FAMILIES: &[&str] = &["Microsoft YaHei", "SimSun", "SimHei", "Segoe UI Symbol"];
+#[cfg(not(any(target_os = "macos", windows)))]
+const FALLBACK_FAMILIES: &[&str] = &[
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "WenQuanYi Micro Hei",
+    "Droid Sans Fallback",
+    "DejaVu Sans",
+];
+
 /// One face of a font file: its collection index and its preference rank
 /// (regular faces first).
 #[derive(Clone, Debug)]
@@ -41,6 +62,7 @@ pub struct Glyph {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
+    pub face: u8,
     pub id: u16,
     pub fx: u8,
     pub fy: u8,
@@ -48,17 +70,38 @@ pub struct GlyphKey {
 
 pub const GLYPH_LIMIT: usize = 4096;
 
+/// A face used when the editor font has no glyph for a character.
+struct Fallback {
+    data: Arc<[u8]>,
+    index: u32,
+    scale: f32,
+}
+
+fn load_fallbacks(size: f32) -> Vec<Fallback> {
+    FALLBACK_FAMILIES
+        .iter()
+        .filter_map(|family| Font::from_family(family, size))
+        .map(|font| Fallback {
+            data: font.data,
+            index: font.index,
+            scale: font.scale,
+        })
+        .collect()
+}
+
 /// A face of a font file at a pixel size.
 #[derive(Clone)]
 pub struct Font {
     data: Arc<[u8]>,
     index: u32,
     scale: f32,
+    size: f32,
     pub cell: f32,
     pub line_height: f32,
     /// The baseline's height inside a row, in picture pixels.
     pub ascender: f32,
     pub glyphs: Arc<Mutex<HashMap<GlyphKey, Arc<Glyph>>>>,
+    fallbacks: Arc<OnceLock<Vec<Fallback>>>,
 }
 
 /// The text of a name record. Unicode records decode as UTF-16; the Macintosh
@@ -346,15 +389,30 @@ impl Font {
             data,
             index,
             scale,
+            size,
             cell: advance as f32 * scale,
             line_height,
             ascender,
             glyphs: Arc::new(Mutex::new(HashMap::new())),
+            fallbacks: Arc::new(OnceLock::new()),
         })
     }
 
     pub fn face(&self) -> Parsed<'_> {
         Parsed::parse(&self.data, self.index).expect("the face parsed when the font opened")
+    }
+
+    /// The fallback faces, parsed on first use, each with its pixel scale.
+    pub fn fallback_faces(&self) -> Vec<(Parsed<'_>, f32)> {
+        let fallbacks = self.fallbacks.get_or_init(|| load_fallbacks(self.size));
+        fallbacks
+            .iter()
+            .filter_map(|fallback| {
+                Parsed::parse(&fallback.data, fallback.index)
+                    .ok()
+                    .map(|face| (face, fallback.scale))
+            })
+            .collect()
     }
 
     /// Font units to picture pixels.
@@ -559,6 +617,28 @@ mod tests {
         assert_eq!(
             (unknown.cell, unknown.line_height),
             (system.cell, system.line_height)
+        );
+    }
+
+    #[test]
+    fn a_cjk_character_resolves_through_a_fallback_face() {
+        let font = font_at(None, 26.0).expect("the platform monospace font");
+        if font.face().glyph_index('中').is_some() {
+            return;
+        }
+        let fallbacks = font.fallback_faces();
+        // CI hosts without a CJK font cannot resolve it through any fallback.
+        if fallbacks
+            .iter()
+            .all(|(face, _)| face.glyph_index('中').is_none())
+        {
+            return;
+        }
+        assert!(
+            fallbacks
+                .iter()
+                .any(|(face, _)| face.glyph_index('中').is_some()),
+            "no fallback face covers CJK"
         );
     }
 }

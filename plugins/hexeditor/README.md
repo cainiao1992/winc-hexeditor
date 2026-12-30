@@ -9,7 +9,8 @@ Edit binary files in Winc, with an offset, hexadecimal and ASCII view.
 Winc 0.4.1 or later. The plugin runs as the native program `.winc-bin/winc-hexeditor`
 (`.winc-bin/winc-hexeditor.exe` on Windows) in the plugin folder. To build it, run
 `cargo build --release` and copy `winc-hexeditor` from the cargo target directory into `.winc-bin`.
-No font ships with the plugin; it uses the font Winc reports, or the platform monospace font.
+No font ships with the plugin; it uses the font Winc reports, or the platform monospace font, and
+falls back to the platform's CJK fonts for glyphs the font lacks.
 
 ## Using the editor
 
@@ -32,6 +33,10 @@ No font ships with the plugin; it uses the font Winc reports, or the platform mo
   writes the whole file over the disk version on the next save.
 - The caret and cursor highlight appear once the canvas has keyboard focus (click once). The byte
   being edited is highlighted in both columns and underlined in the active column.
+- The Data Inspector panel on the right shows the selected bytes (or the byte at the cursor when
+  the selection is shorter than two bytes) as binary, octal, signed and unsigned integers, LEB128,
+  half and full floats, a GUID and text in ASCII, UTF-8, UTF-16, GB18030, BIG5 and SHIFT-JIS. It
+  hides when the canvas is too narrow. Click the Little Endian row to switch byte order.
 
 ## Permissions
 

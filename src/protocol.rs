@@ -1,7 +1,8 @@
 //! The Winc session: page lifecycle, canvas frames, ranged reads and patched saves.
 
+use crate::inspect;
 use crate::model::{self, Column, Document, Nibble, ROW, ascii, hex_text};
-use crate::render::{Colors, Frame, Layout, Scene, draw, paint};
+use crate::render::{Colors, Frame, Inspector, Layout, Scene, draw, paint};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -162,6 +163,8 @@ struct Mount {
     doc: Document,
     /// First row scrolled into view.
     line: u64,
+    /// Whether the data inspector reads multi-byte values little-endian.
+    little: bool,
     /// The file length on disk at the version this document is based on.
     disk: Option<u64>,
     /// Whether the canvas node holds keyboard focus. Winc grants it on the
@@ -194,7 +197,14 @@ struct Snapshot {
     column: Column,
     line: u64,
     focused: bool,
+    inspector: Option<InspectorSnapshot>,
     report: Option<(u64, bool)>,
+}
+
+struct InspectorSnapshot {
+    bytes: Vec<u8>,
+    selected: Option<u64>,
+    little: bool,
 }
 
 type MountRef = Arc<Mutex<Mount>>;
@@ -1136,7 +1146,21 @@ impl Plugin {
                             );
                             let line = mount.line;
                             let size = mount.doc.size;
-                            if let Some((at, column)) = layout.byte_at(x, y, line, size) {
+                            let range = mount.doc.selection();
+                            let length = range.end - range.start;
+                            let selected = (length >= 2).then_some(length);
+                            let toggle = layout.inspector_toggle(
+                                selected.is_some(),
+                                inspect::visible(selected).count(),
+                            );
+                            if let Some((tx, ty, tw, th)) = toggle
+                                && x >= tx
+                                && x < tx + tw
+                                && y >= ty
+                                && y < ty + th
+                            {
+                                mount.little = !mount.little;
+                            } else if let Some((at, column)) = layout.byte_at(x, y, line, size) {
                                 mount.doc.column = column;
                                 mount.doc.move_to(at, false);
                                 if column == Column::Hex {
@@ -1202,6 +1226,31 @@ impl Plugin {
             let rows = layout.rows().max(1);
             let last_row = mount.doc.size.div_ceil(ROW).saturating_sub(1);
 
+            let inspector = if mount.doc.size == 0 || !layout.inspector_fits() {
+                None
+            } else {
+                let range = mount.doc.selection();
+                let length = range.end - range.start;
+                let (offset, selected) = if length >= 2 {
+                    (range.start, Some(length))
+                } else {
+                    (mount.doc.head, None)
+                };
+                let lookahead = inspect::LOOKAHEAD as u64;
+                let want = selected.map_or(lookahead, |count| count.min(lookahead));
+                let end = (offset + want).min(mount.doc.size);
+                let mut bytes = self.read_bytes(host, tab, &mut mount, offset..end, cancel)?;
+                let mut absent = vec![0u8; bytes.len()];
+                mount.doc.missing(offset, &mut absent);
+                if let Some(index) = absent.iter().position(|&flag| flag != 0) {
+                    bytes.truncate(index);
+                }
+                Some(InspectorSnapshot {
+                    bytes,
+                    selected,
+                    little: mount.little,
+                })
+            };
             let first = mount.line * ROW;
             let visible = rows.min(last_row.saturating_sub(mount.line) + 1).max(1);
             let mut data = vec![0u8; (visible * ROW) as usize];
@@ -1228,6 +1277,7 @@ impl Plugin {
                     column: mount.doc.column,
                     line: mount.line,
                     focused: mount.focused,
+                    inspector,
                     report,
                 },
                 clipboard,
@@ -1236,6 +1286,28 @@ impl Plugin {
         if let Some((version, dirty)) = snapshot.report {
             report_dirty(host, tab, version, dirty);
         }
+        let title = host.tr("dataInspector");
+        let eof = host.tr("endOfFile");
+        let little_label = host.tr("littleEndian");
+        let big_label = host.tr("bigEndian");
+        let note = snapshot
+            .inspector
+            .as_ref()
+            .and_then(|inspector| inspector.selected)
+            .map(|count| {
+                let count = count.to_string();
+                host.messages().format("bytesSelected", &[("n", &count)])
+            });
+        let inspector = snapshot.inspector.as_ref().map(|snapshot| Inspector {
+            bytes: &snapshot.bytes,
+            selected: snapshot.selected,
+            little: snapshot.little,
+            title,
+            eof,
+            little_label,
+            big_label,
+            selection_note: note.as_deref(),
+        });
         let scene = Scene {
             rows: &snapshot.data,
             size: snapshot.size,
@@ -1247,6 +1319,7 @@ impl Plugin {
             line: snapshot.line,
             missing: &snapshot.missing,
             focused: snapshot.focused,
+            inspector,
         };
         let mut rgba = {
             let mut buffer = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1457,6 +1530,7 @@ impl Handler for Plugin {
                         file: location(&params),
                         doc: Document::new(0),
                         line: 0,
+                        little: true,
                         disk: None,
                         focused: false,
                         probed: None,

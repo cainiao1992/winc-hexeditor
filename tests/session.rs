@@ -414,7 +414,7 @@ fn a_press_and_keys_edit_the_hex_and_ascii_columns() {
             &json!([{"offset": 0, "length": 1, "base64": "RQ=="}])
         );
 
-        winc.picture(press(1196.0, 11.0), width, height, scale);
+        winc.picture(press(500.0, 11.0), width, height, scale);
         winc.picture(
             vec![
                 key("Home"),
@@ -624,7 +624,9 @@ fn an_inline_frame_shrinks_proportionally_and_leaves_small_ones_alone() {
 fn copying_the_ascii_column_returns_text_or_hex() {
     let mut winc = Winc::open("copy", sample_disk());
     let (width, height) = (800, 200);
-    let mut events = press(790.0, 11.0);
+    let mut events = press(500.0, 11.0);
+    events.push(key("Home"));
+    events.extend((0..15).map(|_| key("ArrowRight")));
     events.extend((0..5).map(|_| shift_key("ArrowLeft")));
     events.push(edit("copy"));
     let reply = winc.inline(events, width, height);
@@ -633,6 +635,20 @@ fn copying_the_ascii_column_returns_text_or_hex() {
     let reply = winc.inline(vec![edit("selectAll"), edit("copy")], width, height);
     let clipboard = reply["result"]["clipboard"].as_str().unwrap();
     assert!(clipboard.starts_with("03 0A 11"), "{clipboard}");
+}
+
+#[test]
+fn the_data_inspector_switches_endianness_without_moving_the_cursor() {
+    let mut winc = Winc::open("inspector", sample_disk());
+    winc.focus(json!(NODE));
+    let (width, height) = (1200, 800);
+    let first = winc.picture(vec![], width, height, 1.0);
+    let toggled = winc.picture(press(1100.0, 605.0), width, height, 1.0);
+    assert_ne!(toggled, first);
+    let back = winc.picture(press(1100.0, 605.0), width, height, 1.0);
+    assert_eq!(back, first);
+    let pressed = winc.picture(press(1100.0, 40.0), width, height, 1.0);
+    assert_eq!(pressed, first);
 }
 
 #[test]

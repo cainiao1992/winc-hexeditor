@@ -2,6 +2,7 @@
 //! selection, cursor and theme colours, in the editor font.
 
 use crate::font::{Font, GLYPH_LIMIT, Glyph, GlyphKey};
+use crate::inspect;
 use crate::model::{Column, Nibble, ROW, ascii};
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use std::collections::HashMap;
@@ -69,6 +70,10 @@ pub fn offset_digits(size: u64) -> usize {
 }
 
 const PAD: f32 = 8.0;
+/// Width of the data inspector's label column, in cells.
+const INSPECTOR_LABEL: usize = 10;
+/// The fewest value cells that still show the data inspector.
+const INSPECTOR_VALUE: usize = 16;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 impl Font {
@@ -83,47 +88,90 @@ impl Font {
         colour: [u8; 3],
     ) {
         let (x, y) = at;
-        for (index, c) in text.chars().enumerate() {
-            let pen = x + index as f32 * self.cell;
+        let fallbacks = if text.chars().any(|c| face.glyph_index(c).is_none()) {
+            self.fallback_faces()
+        } else {
+            Vec::new()
+        };
+        let mut pen = x;
+        for c in text.chars() {
+            let (face_index, id, scale, advance) = match face.glyph_index(c) {
+                Some(id) => (0u8, id, self.scale(), self.cell),
+                None => fallback_glyph(&fallbacks, c, self.cell).unwrap_or((
+                    0,
+                    GlyphId(0),
+                    self.scale(),
+                    self.cell,
+                )),
+            };
             let base_x = pen.floor();
             let base_y = y.floor();
             let fx = (((pen - base_x) * 4.0).round().clamp(0.0, 3.0)) as u8;
             let fy = (((y - base_y) * 4.0).round().clamp(0.0, 3.0)) as u8;
-            let id = face.glyph_index(c).unwrap_or(GlyphId(0));
-            let key = GlyphKey { id: id.0, fx, fy };
+            let key = GlyphKey {
+                face: face_index,
+                id: id.0,
+                fx,
+                fy,
+            };
             let glyph = match glyphs.get(&key) {
                 Some(glyph) => glyph.clone(),
                 None => {
-                    let glyph = Arc::new(rasterize(face, self, id, base_x, base_y, fx, fy));
+                    let source = if face_index == 0 {
+                        face
+                    } else {
+                        &fallbacks[(face_index - 1) as usize].0
+                    };
+                    let glyph = Arc::new(rasterize(source, scale, id, base_x, base_y, fx, fy));
                     if glyphs.len() < GLYPH_LIMIT {
                         glyphs.insert(key, glyph.clone());
                     }
                     glyph
                 }
             };
-            if glyph.width == 0 {
-                continue;
-            }
-            let ox = base_x as i32 + glyph.dx;
-            let oy = base_y as i32 + glyph.dy;
-            let width = glyph.width as usize;
-            for (i, &coverage) in glyph.coverage.iter().enumerate() {
-                if coverage == 0 {
-                    continue;
+            if glyph.width != 0 {
+                let ox = base_x as i32 + glyph.dx;
+                let oy = base_y as i32 + glyph.dy;
+                let width = glyph.width as usize;
+                for (i, &coverage) in glyph.coverage.iter().enumerate() {
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let px = ox + (i % width) as i32;
+                    let py = oy + (i / width) as i32;
+                    if px >= 0 && py >= 0 {
+                        frame.blend(px as usize, py as usize, colour, coverage);
+                    }
                 }
-                let px = ox + (i % width) as i32;
-                let py = oy + (i / width) as i32;
-                if px >= 0 && py >= 0 {
-                    frame.blend(px as usize, py as usize, colour, coverage);
-                }
             }
+            pen += advance;
         }
     }
 }
 
+/// The glyph of `c` from the fallback faces, with its face index, pixel scale
+/// and advance in picture pixels.
+fn fallback_glyph(
+    fallbacks: &[(Parsed<'_>, f32)],
+    c: char,
+    cell: f32,
+) -> Option<(u8, GlyphId, f32, f32)> {
+    for (index, (face, scale)) in fallbacks.iter().enumerate() {
+        if let Some(id) = face.glyph_index(c) {
+            let advance = face
+                .glyph_hor_advance(id)
+                .map(|advance| f32::from(advance) * scale)
+                .unwrap_or(cell);
+            let cells = (advance / cell).round().max(1.0);
+            return Some((index as u8 + 1, id, *scale, cells * cell));
+        }
+    }
+    None
+}
+
 fn rasterize(
     face: &Parsed,
-    font: &Font,
+    scale: f32,
     id: GlyphId,
     base_x: f32,
     base_y: f32,
@@ -138,7 +186,6 @@ fn rasterize(
             coverage: Vec::new(),
         };
     };
-    let scale = font.scale();
     let pen = base_x + f32::from(fx) / 4.0;
     let baseline = base_y + f32::from(fy) / 4.0;
     let left = (pen + f32::from(b.x_min) * scale).floor() - 1.0;
@@ -223,6 +270,7 @@ pub struct Layout {
     pub offset_x: f32,
     pub hex_x: f32,
     pub ascii_x: f32,
+    pub inspector_x: f32,
     /// Width of one monospace cell.
     pub cell: f32,
     /// Baseline distance between rows; row `n` occupies `[n·line_height, (n+1)·line_height)`.
@@ -244,10 +292,19 @@ impl Layout {
         digits: usize,
     ) -> Self {
         let hex_x = PAD + digits as f32 * cell + PAD + cell;
+        let after_hex = hex_x + (ROW as f32 * 3.0 + 1.0) * cell;
+        let ascii_x = after_hex + PAD;
+        let ascii_fits = ascii_x + ROW as f32 * cell + PAD <= width as f32;
+        let inspector_x = if ascii_fits {
+            ascii_x + ROW as f32 * cell + PAD * 2.0
+        } else {
+            after_hex + PAD * 2.0
+        };
         Self {
             offset_x: PAD,
             hex_x,
-            ascii_x: hex_x + (ROW as f32 * 3.0 + 1.0) * cell + PAD,
+            ascii_x,
+            inspector_x,
             cell,
             line_height,
             ascender,
@@ -286,6 +343,33 @@ impl Layout {
         self.ascii_x + ROW as f32 * self.cell + PAD <= self.width as f32
     }
 
+    /// Whether the data inspector fits into the picture.
+    pub fn inspector_fits(&self) -> bool {
+        self.inspector_x + (INSPECTOR_LABEL + INSPECTOR_VALUE) as f32 * self.cell + PAD
+            <= self.width as f32
+    }
+
+    /// The left edge of the inspector's value column.
+    pub fn inspector_value_x(&self) -> f32 {
+        self.inspector_x + INSPECTOR_LABEL as f32 * self.cell
+    }
+
+    /// The clickable row of the little-endian checkbox: the whole row of the
+    /// panel, when the inspector is shown and the row is inside the picture.
+    pub fn inspector_toggle(&self, note: bool, types: usize) -> Option<(f32, f32, f32, f32)> {
+        if !self.inspector_fits() {
+            return None;
+        }
+        let row = 1 + usize::from(note) + types + 1;
+        let top = self.row_top(row as u64);
+        (top < self.height as f32).then_some((
+            self.inspector_x,
+            top,
+            self.width as f32 - self.inspector_x,
+            self.line_height,
+        ))
+    }
+
     /// The byte under `(x, y)` when the view is scrolled `line` rows down, and
     /// which column it hit. Row `n` occupies `[n·line_height, (n+1)·line_height)`.
     pub fn byte_at(&self, x: f32, y: f32, line: u64, size: u64) -> Option<(u64, Column)> {
@@ -293,16 +377,26 @@ impl Layout {
             return None;
         }
         let row = line + (y / self.line_height) as u64;
-        let ascii = self.ascii_fits() && x >= self.ascii_x - self.cell;
-        let index = if ascii {
-            (((x - self.ascii_x) / self.cell).floor().max(0.0) as u64).min(ROW - 1)
+        let (index, column) = if self.ascii_fits() && x >= self.ascii_x - self.cell {
+            if x >= self.ascii_x + ROW as f32 * self.cell {
+                return None;
+            }
+            (
+                (((x - self.ascii_x) / self.cell).floor().max(0.0) as u64).min(ROW - 1),
+                Column::Ascii,
+            )
         } else {
+            if x >= self.hex_x + (ROW as f32 * 3.0 + 1.0) * self.cell {
+                return None;
+            }
             let cells = ((x - self.hex_x) / self.cell).max(0.0);
             let half = (ROW / 2 * 3) as f32;
             let cells = if cells >= half { cells - 1.0 } else { cells };
-            ((cells / 3.0).floor().max(0.0) as u64).min(ROW - 1)
+            (
+                ((cells / 3.0).floor().max(0.0) as u64).min(ROW - 1),
+                Column::Hex,
+            )
         };
-        let column = if ascii { Column::Ascii } else { Column::Hex };
         Some(((row * ROW + index).min(size - 1), column))
     }
 
@@ -359,6 +453,19 @@ pub struct Scene<'a> {
     pub line: u64,
     pub missing: &'a [u8],
     pub focused: bool,
+    pub inspector: Option<Inspector<'a>>,
+}
+
+/// The data inspector of a frame: the inspected bytes and their presentation.
+pub struct Inspector<'a> {
+    pub bytes: &'a [u8],
+    pub selected: Option<u64>,
+    pub little: bool,
+    pub title: &'a str,
+    pub eof: &'a str,
+    pub little_label: &'a str,
+    pub big_label: &'a str,
+    pub selection_note: Option<&'a str>,
 }
 
 /// One drawn frame.
@@ -562,7 +669,106 @@ pub fn draw(frame: &mut Frame, scene: &Scene, font: &Font, line_height: f32) -> 
             frame.rect(cx, cy, cw, ch, scene.colors.caret);
         }
     }
+    if let Some(inspector) = &scene.inspector {
+        draw_inspector(frame, &layout, scene, inspector, font, &face, &mut glyphs);
+    }
     layout
+}
+
+/// Draws the data inspector panel to the right of the byte columns.
+fn draw_inspector(
+    frame: &mut Frame,
+    layout: &Layout,
+    scene: &Scene,
+    inspector: &Inspector,
+    font: &Font,
+    face: &Parsed,
+    glyphs: &mut HashMap<GlyphKey, Arc<Glyph>>,
+) {
+    if !layout.inspector_fits() {
+        return;
+    }
+    let colors = &scene.colors;
+    let value_x = layout.inspector_value_x();
+    let max_chars = (((frame.width as f32 - value_x - PAD) / layout.cell)
+        .floor()
+        .max(0.0)) as usize;
+    font.draw(
+        face,
+        glyphs,
+        frame,
+        (layout.inspector_x, layout.baseline(0)),
+        inspector.title,
+        colors.text_muted,
+    );
+    let mut row = 1u64;
+    if let Some(note) = inspector.selection_note {
+        font.draw(
+            face,
+            glyphs,
+            frame,
+            (layout.inspector_x, layout.baseline(row)),
+            note,
+            colors.text_dim,
+        );
+        row += 1;
+    }
+    for kind in inspect::visible(inspector.selected) {
+        let baseline = layout.baseline(row);
+        font.draw(
+            face,
+            glyphs,
+            frame,
+            (layout.inspector_x, baseline),
+            kind.label,
+            colors.text_dim,
+        );
+        let (text, colour) = match inspect::value(kind, inspector.bytes, inspector.little) {
+            Some(value) => (value, colors.text),
+            None => (inspector.eof.to_owned(), colors.text_muted),
+        };
+        let clipped: String = text.chars().take(max_chars).collect();
+        font.draw(face, glyphs, frame, (value_x, baseline), &clipped, colour);
+        row += 1;
+    }
+    row += 1;
+    let types = inspect::visible(inspector.selected).count();
+    if layout
+        .inspector_toggle(inspector.selection_note.is_some(), types)
+        .is_some()
+    {
+        let baseline = layout.baseline(row);
+        let box_size = (layout.cell * 0.8).max(6.0);
+        let box_x = layout.inspector_x;
+        let box_y = layout.row_top(row) + (layout.line_height - box_size) / 2.0;
+        let border = colors.text_dim;
+        frame.rect(box_x, box_y, box_size, 1.0, border);
+        frame.rect(box_x, box_y + box_size - 1.0, box_size, 1.0, border);
+        frame.rect(box_x, box_y, 1.0, box_size, border);
+        frame.rect(box_x + box_size - 1.0, box_y, 1.0, box_size, border);
+        if inspector.little {
+            let inset = 2.0;
+            frame.rect(
+                box_x + inset,
+                box_y + inset,
+                box_size - 2.0 * inset,
+                box_size - 2.0 * inset,
+                colors.text,
+            );
+        }
+        font.draw(
+            face,
+            glyphs,
+            frame,
+            (layout.inspector_x + layout.cell * 1.5, baseline),
+            if inspector.little {
+                inspector.little_label
+            } else {
+                inspector.big_label
+            },
+            colors.text,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -626,6 +832,7 @@ mod tests {
                 line: 0,
                 missing: &[],
                 focused: true,
+                inspector: None,
             };
             draw(&mut frame, &scene, &font, font.line_height)
         };
@@ -726,6 +933,7 @@ mod tests {
                 line: 0,
                 missing: &[],
                 focused,
+                inspector: None,
             };
             draw(&mut frame, &scene, &font, font.line_height);
             rgba.as_chunks::<4>()
@@ -769,6 +977,7 @@ mod tests {
                 line: 0,
                 missing: &[],
                 focused: true,
+                inspector: None,
             };
             let layout = draw(&mut frame, &scene, &font, font.line_height);
             let (mut hex_caret, mut ascii_caret) = (false, false);
@@ -839,6 +1048,7 @@ mod tests {
             line: 0,
             missing: &[],
             focused: true,
+            inspector: None,
         };
         let layout = draw(&mut frame, &scene, &font, font.line_height);
         assert!(!layout.ascii_fits());
@@ -855,6 +1065,207 @@ mod tests {
             }
         }
         assert!(caret_seen && selection_seen);
+    }
+
+    #[test]
+    fn the_inspector_fits_only_when_its_columns_fit() {
+        let wide = Layout::fit(1200, 400, 8.0, 16.0, 12.0, 8);
+        assert!(wide.inspector_fits());
+        assert!(wide.inspector_x > wide.ascii_x);
+        let narrow = Layout::fit(700, 400, 8.0, 16.0, 12.0, 8);
+        assert!(!narrow.inspector_fits());
+        assert!(narrow.inspector_x > narrow.ascii_x);
+        let squeezed = Layout::fit(500, 400, 8.0, 16.0, 12.0, 8);
+        assert!(!squeezed.inspector_fits());
+        assert!(squeezed.inspector_x > squeezed.hex_x);
+    }
+
+    #[test]
+    fn clicks_right_of_the_byte_columns_hit_no_byte() {
+        let layout = Layout::fit(1200, 400, 8.0, 16.0, 12.0, 8);
+        let y = 8.0;
+        let last = layout.ascii_at(15) + layout.cell * 0.5;
+        assert_eq!(layout.byte_at(last, y, 0, 256), Some((15, Column::Ascii)));
+        assert_eq!(
+            layout.byte_at(layout.ascii_x + ROW as f32 * layout.cell + 1.0, y, 0, 256),
+            None
+        );
+        assert_eq!(layout.byte_at(layout.inspector_x + 10.0, y, 0, 256), None);
+    }
+
+    #[test]
+    fn the_toggle_rect_follows_the_type_rows() {
+        let layout = Layout::fit(1200, 1200, 8.0, 16.0, 12.0, 8);
+        let (x, y, width, height) = layout.inspector_toggle(false, 25).unwrap();
+        assert_eq!(x, layout.inspector_x);
+        assert_eq!(y, 27.0 * 16.0);
+        assert_eq!(width, 1200.0 - layout.inspector_x);
+        assert_eq!(height, 16.0);
+        let (_, noted, _, _) = layout.inspector_toggle(true, 16).unwrap();
+        assert_eq!(noted, 19.0 * 16.0);
+        let short = Layout::fit(1200, 300, 8.0, 16.0, 12.0, 8);
+        assert_eq!(short.inspector_toggle(false, 25), None);
+        let narrow = Layout::fit(700, 1200, 8.0, 16.0, 12.0, 8);
+        assert_eq!(narrow.inspector_toggle(false, 25), None);
+    }
+
+    #[test]
+    fn the_inspector_draws_values_and_changes_with_endianness() {
+        let font = crate::font::font_at(None, 13.0).expect("the platform monospace font");
+        let (width, height) = (1200u32, 500u32);
+        let mut content = vec![0u8; 64];
+        content[..8].copy_from_slice(&[0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01, 0x00]);
+        let mut doc = Document::new(64);
+        doc.store_block(0, content.clone());
+        let mut rows = vec![0u8; 64];
+        doc.shown(0, &mut rows);
+        let colors = Colors::default();
+        let background = colors.background;
+        let render = |little: bool| -> (Vec<u8>, Layout) {
+            let mut rgba = blank(width, height, background);
+            let mut frame = Frame {
+                rgba: &mut rgba,
+                width,
+                height,
+            };
+            let scene = Scene {
+                rows: &rows,
+                size: 64,
+                selection: 0..1,
+                head: 0,
+                nibble: Nibble::High,
+                colors: colors.clone(),
+                column: Column::Hex,
+                line: 0,
+                missing: &[],
+                focused: false,
+                inspector: Some(Inspector {
+                    bytes: &rows[..16],
+                    selected: None,
+                    little,
+                    title: "Data Inspector",
+                    eof: "End of File",
+                    little_label: "Little Endian",
+                    big_label: "Big Endian",
+                    selection_note: None,
+                }),
+            };
+            let layout = draw(&mut frame, &scene, &font, font.line_height);
+            (rgba, layout)
+        };
+        let (little, layout) = render(true);
+        let (big, _) = render(false);
+        assert!(layout.inspector_fits());
+        assert_ne!(little, big);
+        let stride = width as usize * 4;
+        let cut =
+            ((layout.ascii_x + ROW as f32 * layout.cell + PAD) as usize).min(width as usize) * 4;
+        let panel_start =
+            ((layout.inspector_x.floor() as usize).saturating_sub(2)).min(width as usize) * 4;
+        for y in 0..height as usize {
+            let row = &little[y * stride..(y + 1) * stride];
+            let other = &big[y * stride..(y + 1) * stride];
+            assert_eq!(&row[..cut], &other[..cut], "row {y}");
+        }
+        let ink = (0..height as usize).any(|y| {
+            little[y * stride + panel_start..(y + 1) * stride]
+                .chunks(4)
+                .any(|pixel| pixel[..3] != background)
+        });
+        assert!(ink, "the inspector draws in its region");
+    }
+
+    #[test]
+    fn cjk_text_uses_fallback_glyphs_two_cells_wide() {
+        let font = crate::font::font_at(None, 13.0).expect("the platform monospace font");
+        let face = font.face();
+        let cjk_fallback = font
+            .fallback_faces()
+            .iter()
+            .any(|(face, _)| face.glyph_index('中').is_some());
+        // CI hosts without a CJK font cannot render Chinese glyphs.
+        if face.glyph_index('中').is_some() || !cjk_fallback {
+            return;
+        }
+        let (width, height) = (200u32, 40u32);
+        let colors = Colors::default();
+        let mut rgba = blank(width, height, colors.background);
+        let mut frame = Frame {
+            rgba: &mut rgba,
+            width,
+            height,
+        };
+        let mut glyphs = HashMap::new();
+        let x = 10.0;
+        font.draw(
+            &face,
+            &mut glyphs,
+            &mut frame,
+            (x, font.ascender),
+            "小端序",
+            colors.text,
+        );
+        let mut far_ink = false;
+        let mut overflow = false;
+        for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[..3] == colors.background {
+                continue;
+            }
+            let px = (i as u32 % width) as f32;
+            if px >= x + 4.0 * font.cell && px < x + 6.0 * font.cell {
+                far_ink = true;
+            }
+            if px >= x + 6.0 * font.cell + 1.0 {
+                overflow = true;
+            }
+        }
+        assert!(far_ink, "the third CJK character lands in cells 4-5");
+        assert!(!overflow, "three CJK characters stay within six cells");
+    }
+
+    #[test]
+    fn the_endian_toggle_label_names_the_current_order() {
+        let font = crate::font::font_at(None, 13.0).expect("the platform monospace font");
+        let (width, height) = (1200u32, 500u32);
+        let rows = vec![0u8; 64];
+        let colors = Colors::default();
+        let render =
+            |little: bool, little_label: &'static str, big_label: &'static str| -> Vec<u8> {
+                let mut rgba = blank(width, height, colors.background);
+                let mut frame = Frame {
+                    rgba: &mut rgba,
+                    width,
+                    height,
+                };
+                let scene = Scene {
+                    rows: &rows,
+                    size: 64,
+                    selection: 0..1,
+                    head: 0,
+                    nibble: Nibble::High,
+                    colors: colors.clone(),
+                    column: Column::Hex,
+                    line: 0,
+                    missing: &[],
+                    focused: false,
+                    inspector: Some(Inspector {
+                        bytes: &rows[..16],
+                        selected: None,
+                        little,
+                        title: "Data Inspector",
+                        eof: "End of File",
+                        little_label,
+                        big_label,
+                        selection_note: None,
+                    }),
+                };
+                draw(&mut frame, &scene, &font, font.line_height);
+                rgba
+            };
+        assert_eq!(render(true, "AAA", "BBB"), render(true, "AAA", "CCC"));
+        assert_ne!(render(true, "AAA", "BBB"), render(true, "CCC", "BBB"));
+        assert_eq!(render(false, "AAA", "BBB"), render(false, "CCC", "BBB"));
+        assert_ne!(render(false, "AAA", "BBB"), render(false, "AAA", "CCC"));
     }
 }
 
@@ -919,13 +1330,12 @@ mod geometry_tests {
                     );
                 }
             }
-            // Past the right edge of the column the hit stays in the row.
+            // Past the right edge of the column nothing is hit.
             let x = layout.ascii_x + layout.cell * 18.0;
             let y = layout.row_top(3) + layout.line_height * 0.5;
-            let (at, column) = layout.byte_at(x, y, 0, doc_size).unwrap();
             assert_eq!(
-                (at, column),
-                (3 * ROW + ROW - 1, Column::Ascii),
+                layout.byte_at(x, y, 0, doc_size),
+                None,
                 "size {size}: past the ASCII column at ({x:.1}, {y:.1})"
             );
         }
