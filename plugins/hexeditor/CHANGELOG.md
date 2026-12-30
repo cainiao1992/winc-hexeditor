@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Add a Data Inspector panel to the right of the byte columns, showing the selected bytes (or the
   cursor byte when the selection is shorter than two bytes) as binary, octal, signed and unsigned
