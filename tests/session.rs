@@ -50,6 +50,8 @@ struct Winc {
     notices: Vec<Value>,
     writes: Vec<Value>,
     reads: Vec<Value>,
+    picks: Vec<Value>,
+    pick: Option<u64>,
     pending: Vec<u8>,
     next: u64,
     edits: bool,
@@ -108,6 +110,8 @@ impl Winc {
             notices: Vec::new(),
             writes: Vec::new(),
             reads: Vec::new(),
+            picks: Vec::new(),
+            pick: None,
             pending: Vec::new(),
             next: 0,
             edits: true,
@@ -211,6 +215,13 @@ impl Winc {
                 };
                 self.send(&json!({
                     "jsonrpc": "2.0", "id": message["id"], "result": {"written": done}
+                }));
+            }
+            Some("winc/showPick") => {
+                self.picks.push(message["params"].clone());
+                let index = self.pick.take().map_or(Value::Null, Value::from);
+                self.send(&json!({
+                    "jsonrpc": "2.0", "id": message["id"], "result": {"index": index}
                 }));
             }
             Some("winc/setDirty") => {
@@ -463,12 +474,13 @@ fn dirty_reports_carry_increasing_versions() {
 }
 
 #[test]
-fn external_changes_reload_clean_files_and_drop_dirty_edits() {
+fn external_changes_reload_clean_files_and_ask_on_dirty_ones() {
     let mut winc = Winc::open("clean-change", sample_disk());
     winc.picture(vec![], 1200, 800, 1.0);
     winc.replace_disk(vec![0xAB; 2048]);
     std::thread::sleep(Duration::from_millis(250));
     winc.picture(vec![], 1200, 800, 1.0);
+    assert!(winc.picks.is_empty());
     assert!(winc.notices.is_empty(), "{:?}", winc.notices);
     assert!(
         winc.reads
@@ -476,18 +488,51 @@ fn external_changes_reload_clean_files_and_drop_dirty_edits() {
             .any(|read| read["offset"] == 0 && read["length"] == 2048)
     );
 
-    let mut winc = Winc::open("dirty-change", sample_disk());
+    let mut winc = Winc::open("dirty-reload", sample_disk());
     winc.picture(vec![], 1200, 800, 1.0);
     winc.picture(vec![key("4")], 1200, 800, 1.0);
     assert!(winc.dirty);
+    winc.pick = Some(0);
     winc.replace_disk(vec![0xCD; 2048]);
     std::thread::sleep(Duration::from_millis(250));
     winc.picture(vec![], 1200, 800, 1.0);
-    assert!(winc.notices.iter().any(|notice| notice["level"] == "error"));
+    assert_eq!(winc.picks.len(), 1);
     assert!(!winc.dirty);
     assert!(winc.reads.iter().any(|read| read["length"] == 2048));
     assert_eq!(winc.save(), true);
     assert_eq!(winc.last_edits(), &json!([]));
+
+    let mut winc = Winc::open("dirty-keep", sample_disk());
+    winc.picture(vec![], 1200, 800, 1.0);
+    winc.picture(vec![key("4")], 1200, 800, 1.0);
+    assert!(winc.dirty);
+    winc.pick = Some(1);
+    winc.replace_disk(vec![0xCD; 2048]);
+    std::thread::sleep(Duration::from_millis(250));
+    winc.picture(vec![], 1200, 800, 1.0);
+    assert_eq!(winc.picks.len(), 1);
+    assert!(winc.dirty);
+    winc.picture(vec![edit("undo")], 1200, 800, 1.0);
+    assert!(!winc.dirty);
+
+    let mut winc = Winc::open("dirty-overwrite", sample_disk());
+    winc.picture(vec![], 1200, 800, 1.0);
+    winc.picture(vec![key("4")], 1200, 800, 1.0);
+    winc.pick = Some(1);
+    winc.replace_disk(vec![0xCD; 2048]);
+    std::thread::sleep(Duration::from_millis(250));
+    winc.picture(vec![], 1200, 800, 1.0);
+    assert!(winc.dirty);
+    assert_eq!(winc.save(), true);
+    assert_eq!(winc.writes.len(), 1);
+    let write = &winc.writes[0];
+    assert!(write.get("edits").is_none());
+    assert_eq!(write["offset"], 0);
+    assert_eq!(write["length"], 4096);
+    let expected = sample_disk();
+    assert_eq!(winc.disk.len(), expected.len());
+    assert_eq!(winc.disk[0], 0x43);
+    assert_eq!(&winc.disk[1..], &expected[1..]);
 }
 
 #[test]

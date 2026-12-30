@@ -6,14 +6,15 @@ Edit binary files in Winc, with an offset, hexadecimal and ASCII view.
 
 ## Requirements
 
-Winc 0.4.0 or later. The plugin runs as the native program `.winc-bin/winc-hexeditor`
+Winc 0.4.1 or later. The plugin runs as the native program `.winc-bin/winc-hexeditor`
 (`.winc-bin/winc-hexeditor.exe` on Windows) in the plugin folder. To build it, run
 `cargo build --release` and copy `winc-hexeditor` from the cargo target directory into `.winc-bin`.
 No font ships with the plugin; it uses the font Winc reports, or the platform monospace font.
 
 ## Using the editor
 
-- Open a file with **Open With** → **Hex Editor**. Remote files work the same as local ones.
+- Open any file with **Open With** → **Hex Editor**. Remote files work the same as local ones.
+- Winc shows the plugin icon for `.bin` and `.hex` files.
 - Click the hex or ASCII column, or use the arrow keys, Page Up, Page Down, Home and End. In the
   hex column, Left and Right move between the two nibbles of a byte. Hold Shift to select.
 - Type hex digits in the hex column (two nibbles per byte) or printable characters in the ASCII
@@ -25,16 +26,16 @@ No font ships with the plugin; it uses the font Winc reports, or the platform mo
   the ASCII column is active and every selected byte is printable. Cut removes the selected bytes.
   Paste accepts hex pairs in the hex column and plain text in the ASCII column.
 - Saving writes the edits as one ranged patch, including insertions and deletions, or streams the
-  whole file in 512 KiB chunks when the change set is too large for one request. On hosts that do
-  not support ranged patches (Winc 0.4.0), saving always streams the whole file. If the file changed
-  on disk while open, Winc rejects the write and the plugin reloads the file instead of overwriting
-  it.
+  whole file in 512 KiB chunks when the change set is too large for one request. If the file changed
+  on disk while open without unsaved edits, the plugin reloads it. With unsaved edits the plugin
+  keeps the edits and undo history and asks whether to reload from disk or keep them; keeping them
+  writes the whole file over the disk version on the next save.
 - The caret and cursor highlight appear once the canvas has keyboard focus (click once). The byte
   being edited is highlighted in both columns and underlined in the active column.
 
 ## Permissions
 
-`file` scope `all`: the page opens any binary file the user chooses, including remote files, and
+`file` scope `all`: the page opens any file the user chooses, including remote files, and
 reads it in blocks. Writes only happen during a save, with the save token Winc gives the plugin.
 The plugin keeps no data of its own and sends nothing to other services.
 

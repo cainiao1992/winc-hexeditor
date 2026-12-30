@@ -37,6 +37,8 @@ const REPLY_OVERHEAD: usize = 8 << 10;
 const FONT_SIZE: f32 = 13.0;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const CHOICE_TIMEOUT: Duration = Duration::from_secs(60);
+const CHOICE_TIMEOUT_FALLBACK: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const REMOTE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -141,6 +143,18 @@ fn location(params: &Value) -> Value {
     file
 }
 
+/// How unsaved edits stand against a newer version on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiskConflict {
+    #[default]
+    None,
+    /// The file changed on disk while the page is dirty; edits are kept until
+    /// the user chooses between reloading and keeping them.
+    Pending,
+    /// The user chose to keep edits; the next save writes the whole file.
+    Keeping,
+}
+
 /// One open file page.
 struct Mount {
     /// The file location as the host addressed it: `{path?, remote?}`.
@@ -164,6 +178,10 @@ struct Mount {
     /// Whether a save is writing this page, which keeps the document stable
     /// while the save releases the mount lock between requests.
     saving: bool,
+    /// How the current document relates to changes on disk.
+    conflict: DiskConflict,
+    /// Whether the user was told about an unresolved conflict.
+    warned: bool,
 }
 
 struct Snapshot {
@@ -337,7 +355,7 @@ impl Plugin {
                 mount.probed = Some(Instant::now());
                 Ok(())
             }
-            Err(e) if e.code() == CONFLICT => self.reconcile(host, tab, mount, cancel),
+            Err(e) if e.code() == CONFLICT => self.reload(host, tab, mount, cancel),
             Err(e) => Err(e),
         }
     }
@@ -367,20 +385,15 @@ impl Plugin {
         Ok((data, disk, reply["changed"] == json!(true)))
     }
 
-    /// Adopts the file as it is on disk now: drops edits, history and cached
-    /// blocks, and tells the user when unsaved edits were lost.
+    /// Adopts the file as it is on disk now after the user chose to reload it:
+    /// drops edits and history, and reports the page clean.
     fn adopt(&self, host: &Host, tab: u64, mount: &mut Mount, length: u64) {
-        let lost = mount.doc.is_dirty();
         mount.doc.reset(length);
         mount.disk = Some(length);
         let last_row = length.div_ceil(ROW).saturating_sub(1);
         mount.line = mount.line.min(last_row);
-        if lost {
-            host.notify(
-                "winc/notify",
-                json!({"message": host.tr("externalChange"), "level": "error"}),
-            );
-        }
+        mount.conflict = DiskConflict::None;
+        mount.warned = false;
         mount.version += 1;
         mount.reported_dirty = false;
         mount.reported = false;
@@ -388,40 +401,167 @@ impl Plugin {
         report_dirty(host, tab, mount.version, false);
     }
 
-    /// The host refused a read because the file changed under a dirty page:
-    /// drop the edits, make the page clean so the host may rebase, and read the
-    /// new file length.
-    fn reconcile(
+    /// Tells the user about an unresolved conflict once.
+    fn warn_conflict(&self, host: &Host, mount: &mut Mount) {
+        if mount.warned {
+            return;
+        }
+        mount.warned = true;
+        host.notify(
+            "winc/notify",
+            json!({"message": host.tr("externalChange"), "level": "error"}),
+        );
+    }
+
+    /// Reloads the file from disk after the user chose to discard edits. The
+    /// page is reported clean first so the host may rebase its file version.
+    fn reload(
         &self,
         host: &Host,
         tab: u64,
         mount: &mut Mount,
         cancel: &Cancel,
     ) -> Result<(), RpcError> {
-        let lost = mount.doc.is_dirty();
-        mount.doc.reset(0);
-        mount.disk = None;
-        if lost {
-            host.notify(
-                "winc/notify",
-                json!({"message": host.tr("externalChange"), "level": "error"}),
-            );
-        }
+        let dirty = mount.doc.is_dirty();
         mount.version += 1;
         mount.reported_dirty = false;
         mount.reported = false;
         report_dirty(host, tab, mount.version, false);
         let file = mount.file.clone();
-        let (_, length, _) = self.read_range(host, tab, &file, 0, 1, cancel)?;
-        mount.disk = Some(length);
+        let read = self.read_range(host, tab, &file, 0, 1, cancel);
+        let (_, length, _) = match read {
+            Ok(read) => read,
+            Err(e) => {
+                mount.version += 1;
+                mount.reported_dirty = dirty;
+                mount.reported = true;
+                report_dirty(host, tab, mount.version, dirty);
+                return Err(e);
+            }
+        };
         mount.doc.reset(length);
+        mount.disk = Some(length);
         let last_row = length.div_ceil(ROW).saturating_sub(1);
         mount.line = mount.line.min(last_row);
+        mount.conflict = DiskConflict::None;
+        mount.warned = false;
         mount.probed = Some(Instant::now());
         Ok(())
     }
 
-    /// Loads disk block `block` into the cache, adopting external changes.
+    /// Reports the page clean so the host accepts the newer disk version as
+    /// the page's new basis, reads that version's length, and reports the page
+    /// dirty again. The next save must then write the whole file.
+    fn keep_edits(
+        &self,
+        host: &Host,
+        tab: u64,
+        mount: &mut Mount,
+        cancel: &Cancel,
+    ) -> Result<(), RpcError> {
+        mount.version += 1;
+        mount.reported_dirty = false;
+        mount.reported = false;
+        report_dirty(host, tab, mount.version, false);
+        let file = mount.file.clone();
+        let read = self.read_range(host, tab, &file, 0, 1, cancel);
+        if let Ok((_, length, _)) = &read {
+            mount.disk = Some(*length);
+            mount.conflict = DiskConflict::Keeping;
+            mount.warned = false;
+            mount.probed = Some(Instant::now());
+        }
+        mount.version += 1;
+        mount.reported_dirty = true;
+        mount.reported = true;
+        report_dirty(host, tab, mount.version, true);
+        read.map(|_| ())
+    }
+
+    /// Asks the user whether to reload the file from disk or keep the edits.
+    /// Returns `true` when the file was reloaded.
+    fn choose_conflict(
+        &self,
+        host: &Host,
+        tab: u64,
+        mount: &mut Mount,
+        cancel: &Cancel,
+    ) -> Result<bool, RpcError> {
+        let params = json!({
+            "title": host.tr("externalTitle"),
+            "items": [
+                {
+                    "label": host.tr("reloadFromDisk"),
+                    "detail": host.tr("reloadDetail")
+                },
+                {
+                    "label": host.tr("keepEdits"),
+                    "detail": host.tr("keepDetail")
+                }
+            ],
+            "selected": 1,
+        });
+        let advertises_picker = host.init().capabilities()["requests"]
+            .as_array()
+            .is_some_and(|methods| methods.iter().any(|method| method == "winc/showPick"));
+        let timeout = if advertises_picker {
+            CHOICE_TIMEOUT
+        } else {
+            CHOICE_TIMEOUT_FALLBACK
+        };
+        match host.request("winc/showPick", params, timeout, cancel) {
+            Ok(reply) => match reply["index"].as_u64() {
+                Some(0) => match self.reload(host, tab, mount, cancel) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.code() == Fault::Cancelled.code() => Err(e),
+                    Err(_) => {
+                        mount.conflict = DiskConflict::Pending;
+                        self.warn_conflict(host, mount);
+                        Ok(false)
+                    }
+                },
+                _ => {
+                    if self.keep_edits(host, tab, mount, cancel).is_err() {
+                        mount.conflict = DiskConflict::Pending;
+                        self.warn_conflict(host, mount);
+                    }
+                    Ok(false)
+                }
+            },
+            Err(e) if e.code() == Fault::Cancelled.code() => Err(e),
+            Err(e) if e.code() == Fault::Failed.code() => {
+                if self.keep_edits(host, tab, mount, cancel).is_err() {
+                    mount.conflict = DiskConflict::Pending;
+                }
+                self.warn_conflict(host, mount);
+                Ok(false)
+            }
+            Err(_) => {
+                mount.conflict = DiskConflict::Pending;
+                self.warn_conflict(host, mount);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Handles a newer disk version while the page has unsaved edits: keeps
+    /// the edits and asks the user what to do. Returns `true` if reloaded.
+    fn detect_conflict(
+        &self,
+        host: &Host,
+        tab: u64,
+        mount: &mut Mount,
+        cancel: &Cancel,
+    ) -> Result<bool, RpcError> {
+        if mount.conflict == DiskConflict::Pending {
+            return Ok(false);
+        }
+        mount.conflict = DiskConflict::Pending;
+        self.choose_conflict(host, tab, mount, cancel)
+    }
+
+    /// Loads disk block `block` into the cache. Keeps edits when the file
+    /// changed on disk under a dirty page and asks the user what to do.
     fn load_block(
         &self,
         host: &Host,
@@ -430,6 +570,9 @@ impl Plugin {
         block: u64,
         cancel: &Cancel,
     ) -> Result<(), RpcError> {
+        if mount.conflict == DiskConflict::Pending {
+            return Ok(());
+        }
         let offset = block * model::BLOCK;
         if offset >= mount.doc.disk_size {
             return Ok(());
@@ -439,7 +582,13 @@ impl Plugin {
         let (data, disk, changed) = match reply {
             Ok(reply) => reply,
             Err(e) if e.code() == CONFLICT => {
-                self.reconcile(host, tab, mount, cancel)?;
+                if mount.doc.is_dirty() {
+                    if self.detect_conflict(host, tab, mount, cancel)? {
+                        return self.load_block(host, tab, mount, block, cancel);
+                    }
+                    return Ok(());
+                }
+                self.reload(host, tab, mount, cancel)?;
                 let offset = block * model::BLOCK;
                 if offset >= mount.doc.disk_size {
                     return Ok(());
@@ -447,7 +596,13 @@ impl Plugin {
                 let length = model::BLOCK.min(mount.doc.disk_size - offset);
                 let (data, disk, changed) =
                     self.read_range(host, tab, &mount.file, offset, length, cancel)?;
-                if changed {
+                if changed || mount.disk != Some(disk) {
+                    if mount.doc.is_dirty() {
+                        if self.detect_conflict(host, tab, mount, cancel)? {
+                            return self.load_block(host, tab, mount, block, cancel);
+                        }
+                        return Ok(());
+                    }
                     self.adopt(host, tab, mount, disk);
                     return Ok(());
                 }
@@ -457,7 +612,13 @@ impl Plugin {
             }
             Err(e) => return Err(e),
         };
-        if changed {
+        if changed || mount.disk != Some(disk) {
+            if mount.doc.is_dirty() {
+                if self.detect_conflict(host, tab, mount, cancel)? {
+                    return self.load_block(host, tab, mount, block, cancel);
+                }
+                return Ok(());
+            }
             self.adopt(host, tab, mount, disk);
             return Ok(());
         }
@@ -528,7 +689,7 @@ impl Plugin {
         mount: &mut Mount,
         cancel: &Cancel,
     ) -> Result<bool, RpcError> {
-        if mount.disk.is_none() {
+        if mount.disk.is_none() || mount.conflict == DiskConflict::Pending {
             return Ok(false);
         }
         if mount
@@ -541,18 +702,20 @@ impl Plugin {
         let file = mount.file.clone();
         match self.read_range(host, tab, &file, 0, 1, cancel) {
             Ok((_, length, changed)) => {
-                if changed {
-                    self.adopt(host, tab, mount, length);
-                    return Ok(true);
-                }
-                if mount.disk != Some(length) {
+                if changed || mount.disk != Some(length) {
+                    if mount.doc.is_dirty() {
+                        return self.detect_conflict(host, tab, mount, cancel);
+                    }
                     self.adopt(host, tab, mount, length);
                     return Ok(true);
                 }
                 Ok(false)
             }
             Err(e) if e.code() == CONFLICT => {
-                self.reconcile(host, tab, mount, cancel)?;
+                if mount.doc.is_dirty() {
+                    return self.detect_conflict(host, tab, mount, cancel);
+                }
+                self.reload(host, tab, mount, cancel)?;
                 Ok(true)
             }
             Err(e) => Err(e),
@@ -948,6 +1111,9 @@ impl Plugin {
                 } else {
                     self.probe(host, tab, &mut mount, cancel)?;
                 }
+                if mount.conflict == DiskConflict::Pending && !events.is_empty() {
+                    self.choose_conflict(host, tab, &mut mount, cancel)?;
+                }
                 if mount.doc.size != layout_size {
                     layout_size = mount.doc.size;
                     layout = fit(layout_size);
@@ -1159,15 +1325,25 @@ impl Plugin {
             .unwrap_or(DEFAULT_INLINE_FILE);
         let (mode, size) = {
             let mut mount = lock_mount(mount);
+            if mount.conflict == DiskConflict::Pending {
+                self.warn_conflict(host, &mut mount);
+                return Err(stale());
+            }
             self.ensure_opened(host, tab, &mut mount, cancel)?;
             let file_body = serde_json::to_string(file)
                 .map(|text| text.len())
                 .unwrap_or(0);
             let body = patch_body_len(&mount.doc) + file_body + token.len() + 128;
-            (
-                save_mode(body, mount.doc.size, body_limit, inline_file),
-                mount.doc.size,
-            )
+            let mode = if mount.conflict == DiskConflict::Keeping {
+                if mount.doc.size <= inline_file {
+                    SaveMode::Chunks
+                } else {
+                    SaveMode::TooLarge
+                }
+            } else {
+                save_mode(body, mount.doc.size, body_limit, inline_file)
+            };
+            (mode, mount.doc.size)
         };
         match mode {
             SaveMode::Patch => {
@@ -1180,7 +1356,8 @@ impl Plugin {
                     Ok(_) => {}
                     Err(e) if e.code() == CONFLICT => {
                         let mut mount = lock_mount(mount);
-                        self.abandon(host, tab, &mut mount);
+                        mount.conflict = DiskConflict::Pending;
+                        self.warn_conflict(host, &mut mount);
                         return Err(stale());
                     }
                     Err(e) if e.code() == Fault::Invalid.code() => {
@@ -1202,6 +1379,9 @@ impl Plugin {
         mount.disk = Some(mount.doc.size);
         mount.file = file.clone();
         mount.reported = false;
+        mount.conflict = DiskConflict::None;
+        mount.warned = false;
+        mount.probed = Some(Instant::now());
         Ok(json!(true))
     }
 
@@ -1235,7 +1415,8 @@ impl Plugin {
                 Ok(_) => {}
                 Err(e) if e.code() == CONFLICT => {
                     let mut mount = lock_mount(mount);
-                    self.abandon(host, tab, &mut mount);
+                    mount.conflict = DiskConflict::Pending;
+                    self.warn_conflict(host, &mut mount);
                     return Err(stale());
                 }
                 Err(e) => return Err(e),
@@ -1247,25 +1428,6 @@ impl Plugin {
             cancel.check()?;
         }
         Ok(())
-    }
-
-    /// Drops the edits after a failed write because the file changed on disk.
-    fn abandon(&self, host: &Host, tab: u64, mount: &mut Mount) {
-        let lost = mount.doc.is_dirty();
-        mount.doc.reset(0);
-        mount.disk = None;
-        mount.line = 0;
-        mount.probed = None;
-        if lost {
-            host.notify(
-                "winc/notify",
-                json!({"message": host.tr("externalChange"), "level": "error"}),
-            );
-        }
-        mount.version += 1;
-        mount.reported_dirty = false;
-        mount.reported = false;
-        report_dirty(host, tab, mount.version, false);
     }
 }
 
@@ -1302,6 +1464,8 @@ impl Handler for Plugin {
                         reported_dirty: false,
                         reported: false,
                         saving: false,
+                        conflict: DiskConflict::None,
+                        warned: false,
                     })),
                 );
                 drop(state);

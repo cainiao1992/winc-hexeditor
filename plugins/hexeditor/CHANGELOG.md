@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3
+
+- Require Winc 0.4.1 or later for ranged reads and writes, canvas editing commands and `openWithOnly`.
+- List Hex Editor in Open With for every file instead of only known binary extensions.
+- Show the plugin file icon for `.bin` and `.hex` files only.
+- Keep unsaved edits and undo history when another program writes the open file, and ask whether to
+  reload from disk or keep the edits.
+
 ## 0.2.2
 
 - Ship the plugin icon in the package.

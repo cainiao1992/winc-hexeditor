@@ -1,7 +1,12 @@
 {
   "plugin.name": "Hex Editor",
   "plugin.description": "Edit binary files with a hexadecimal and ASCII view, undo, redo, clipboard and ranged saves.",
-  "externalChange": "The file changed on disk. Unsaved edits were discarded.",
+  "externalChange": "The file changed on disk. Reload it from disk or keep your edits.",
+  "externalTitle": "The file changed on disk",
+  "reloadFromDisk": "Reload from disk",
+  "reloadDetail": "Discard unsaved edits and undo history",
+  "keepEdits": "Keep my edits",
+  "keepDetail": "Keep unsaved edits and overwrite the file on the next save",
   "conflict": "The file changed on disk since it was opened.",
   "pasteUnparsed": "The clipboard text is not a sequence of hexadecimal byte pairs.",
   "selectionLarge": "The selection is too large to copy.",

@@ -1,7 +1,12 @@
 {
   "plugin.name": "Hex Editor",
   "plugin.description": "以十六进制和 ASCII 双栏视图编辑二进制文件，支持撤销、重做、剪贴板与按范围保存。",
-  "externalChange": "文件在磁盘上已被修改，未保存的改动被丢弃。",
+  "externalChange": "文件在磁盘上已被修改，请从磁盘重新加载或保留未保存的改动。",
+  "externalTitle": "文件在磁盘上已被修改",
+  "reloadFromDisk": "从磁盘重新加载",
+  "reloadDetail": "丢弃未保存的改动与撤销记录",
+  "keepEdits": "保留我的改动",
+  "keepDetail": "保留未保存的改动，下次保存时覆盖文件",
   "conflict": "文件自打开起已在磁盘上被修改。",
   "pasteUnparsed": "剪贴板文字不是成对的十六进制字节序列。",
   "selectionLarge": "选区太大，无法复制。",
